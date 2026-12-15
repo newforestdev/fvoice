@@ -174,6 +174,8 @@ impl Voice {
             .map_err(anyhow::Error::msg)?;
         let prefix = build_codec_prefix_voice_design(&m.tts_config.talker_config, "english")?;
         let mut cfg = m.gen_config.clone();
+        // Reduce sampling drift on cloned speech while retaining variation.
+        cfg.temperature = cfg.temperature.min(0.7);
         cfg.max_new_tokens = (ids.len() * 12 + 32).min(512) as _;
         let mut state = {
             let mut slot = SpeechSlot::new("prefill");
