@@ -56,8 +56,8 @@ pub fn parse_tool(s: &str) -> Option<(String, Value)> {
     }
     Some((name.into(), args.into()))
 }
-// Queue complete clauses as soon as they are stable. Don't speak part of
-// a number, an abbreviation, a URL or a control tag.
+/// Submit complete sentences to TTS. The final emit flushes any remaining
+/// text, including replies without terminal punctuation.
 fn speech_boundary(text: &str) -> usize {
     if text.contains(['<', '>']) {
         return 0;
@@ -71,7 +71,7 @@ fn speech_boundary(text: &str) -> usize {
         if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
             continue;
         }
-        if "!?;".contains(c) || (i >= 12 && ",:，".contains(c) && !tail.is_empty()) {
+        if matches!(c, '!' | '?') {
             return end;
         }
         if c == '.' {
@@ -87,17 +87,6 @@ fn speech_boundary(text: &str) -> usize {
                 continue;
             }
             return end;
-        }
-    }
-    // First clause of a longer, unpunctuated reply. Require a complete
-    // following word boundary, and prefer natural grammatical breaks.
-    for (i, _) in text.match_indices(char::is_whitespace) {
-        if i >= 24
-            && ["and ", "but ", "because ", "which ", "so ", "then "]
-                .iter()
-                .any(|w| text[i..].trim_start().starts_with(w))
-        {
-            return i;
         }
     }
     0
@@ -991,6 +980,18 @@ mod tests {
         assert!(!spare(ms(44), ms(30)));
         assert!(!spare(ms(5), estimate(ms(10), ms(80))));
         assert!(estimate(ms(80), ms(20)) > ms(20));
+    }
+    #[test]
+    fn sentence_boundaries() {
+        let list = "Tokyo has many attractions, including Meiji Shrine, Tokyo Tower, and Shibuya Crossing.";
+        for (i, _) in list.char_indices() {
+            assert_eq!(speech_boundary(&list[..i]), 0);
+        }
+        assert_eq!(speech_boundary(list), list.len());
+        assert_eq!(speech_boundary("Here are two options: tea; or coffee"), 0);
+        assert_eq!(speech_boundary("Tea, or coffee? More"), 15);
+        assert_eq!(speech_boundary("One sentence. Another"), 13);
+        assert_eq!(speech_boundary("第一，第二。"), "第一，第二。".len());
     }
     #[test]
     fn stable_speech() {
