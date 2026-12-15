@@ -1,0 +1,9 @@
+/target/
+/models/
+*.log
+/speech.wav
+/encoder.npy
+.DS_Store
+
+/.mlx-native
+/voices/
