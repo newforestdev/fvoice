@@ -295,6 +295,8 @@ fn spare(elapsed: Duration, cost: Duration) -> bool {
 
 #[derive(Default)]
 pub struct Timings {
+    pub paired: bool,
+    pub reused: bool,
     pub wait: Duration,
     pub hold: Duration,
     pub listener: Duration,
@@ -304,7 +306,14 @@ pub struct Timings {
     pub tokens: usize,
     pub yielded: Option<std::time::Instant>,
 }
+struct Preview {
+    row: Vec<f32>,
+    cache: Cache,
+    output: (A, A),
+}
+
 pub struct Session {
+    preview: Option<Preview>,
     pub timing: Timings,
     decode_cost: Duration,
     lm: Thinker,
@@ -375,6 +384,7 @@ impl Session {
         let pad = n(&c, "pad_id") as u32;
 
         let mut s = Self {
+            preview: None,
             timing: Timings::default(),
             decode_cost: Duration::ZERO,
             lm: Thinker::load(dir)?,
@@ -508,6 +518,7 @@ impl Session {
         self.active || self.tool.is_some() || !self.inserts.is_empty() || self.result_wait.is_some()
     }
     pub fn cancel(&mut self) {
+        self.preview = None;
         if !self.active && self.tool.is_none() {
             return;
         }
@@ -642,7 +653,23 @@ impl Session {
         ensure!(
             self.listener.is_none() && row.len() == 1024 && pcm.len() == crate::listener::FRAME
         );
-        self.process_inner(pcm, frame_start, Some((row, elapsed)))
+        self.process_inner(pcm, frame_start, Some((row, elapsed)), None)
+    }
+    pub fn process_with_preview(
+        &mut self,
+        pcm: &[f32],
+        frame_start: std::time::Instant,
+        row: &[f32],
+        elapsed: Duration,
+        next: &[f32],
+    ) -> Result<Vec<Event>> {
+        ensure!(
+            self.listener.is_none()
+                && row.len() == 1024
+                && next.len() == 1024
+                && pcm.len() == crate::listener::FRAME
+        );
+        self.process_inner(pcm, frame_start, Some((row, elapsed)), Some(next))
     }
     pub fn process(&mut self, pcm: &[f32]) -> Result<Vec<Event>> {
         self.process_at(pcm, std::time::Instant::now())
@@ -653,13 +680,14 @@ impl Session {
         pcm: &[f32],
         frame_start: std::time::Instant,
     ) -> Result<Vec<Event>> {
-        self.process_inner(pcm, frame_start, None)
+        self.process_inner(pcm, frame_start, None, None)
     }
     fn process_inner(
         &mut self,
         pcm: &[f32],
         frame_start: std::time::Instant,
         encoded: Option<(&[f32], Duration)>,
+        next: Option<&[f32]>,
     ) -> Result<Vec<Event>> {
         self.timing = Timings::default();
         self.pump()?;
@@ -667,6 +695,22 @@ impl Session {
         let _guard = acquire(true);
         let locked = std::time::Instant::now();
         self.timing.wait = locked - waiting;
+        // No first-row side effect is speculated. Every queued control
+        // operation invalidates reuse before it can change the cache.
+        let eligible = encoded.is_some()
+            && !self.open
+            && self.tool.is_none()
+            && !self.consume
+            && self.replay.is_empty()
+            && self.inserts.is_empty()
+            && self.result_wait.is_none()
+            && self.prev == self.pad;
+        let cached = self.preview.take().filter(|p| {
+            eligible
+                && p.cache.pos == self.cache.pos + 1
+                && encoded.is_some_and(|(row, _)| p.row == row)
+        });
+        let next = next.filter(|_| eligible && self.lm.can_pair(&self.cache));
         let enc = if let Some((row, elapsed)) = encoded {
             self.timing.listener = elapsed;
             Some(A::from_slice(row, &[1, 1, 1024]))
@@ -680,7 +724,7 @@ impl Session {
             enc
         };
         let result = match enc {
-            Some(enc) => self.process_locked(pcm, frame_start, enc),
+            Some(enc) => self.process_locked(pcm, frame_start, enc, next, cached),
             None => self.poll(),
         };
         self.timing.hold = locked.elapsed();
@@ -691,6 +735,8 @@ impl Session {
         pcm: &[f32],
         frame_start: std::time::Instant,
         enc: A,
+        next: Option<&[f32]>,
+        cached: Option<Preview>,
     ) -> Result<Vec<Event>> {
         use std::time::Instant;
         let voice = self.lag >= 0.01;
@@ -739,9 +785,34 @@ impl Session {
         }
         self.timing.fusion = fusion.elapsed();
         let decode = Instant::now();
-        let (h, logits) = self.lm.forward(&emb, &mut self.cache)?;
+        let mut speculative = None;
+        let (h, logits) = if let Some(p) = cached {
+            self.cache = p.cache;
+            self.timing.reused = true;
+            p.output
+        } else if let Some(row) = next {
+            // Use the same sequential fusion window as ordinary inference.
+            // The real yield and fusion histories advance once per real frame.
+            let mut heads = self.heads.clone();
+            let projected = heads.project(&A::from_slice(row, &[1, 1, 1024]))?;
+            let other = heads.fuse(&text, &projected, true)?;
+            let [first, second] = self
+                .lm
+                .forward_pair(&cat(&emb, &other, 1)?, &mut self.cache)?;
+            speculative = Some(Preview {
+                row: row.to_vec(),
+                cache: self.cache.retain_first(),
+                output: second,
+            });
+            self.timing.paired = true;
+            first
+        } else {
+            self.lm.forward(&emb, &mut self.cache)?
+        };
         self.timing.thinker = decode.elapsed();
-        self.decode_cost = estimate(self.decode_cost, self.timing.thinker);
+        if !self.timing.paired && !self.timing.reused {
+            self.decode_cost = estimate(self.decode_cost, self.timing.thinker);
+        }
         if consumed && !self.replay.is_empty() {
             let r = ops::concatenate_axis(&self.replay, 1)?;
             self.replay.clear();
@@ -798,6 +869,9 @@ impl Session {
         }
         if consumed {
             tok = self.pad
+        }
+        if tok == self.pad {
+            self.preview = speculative;
         }
         if let Some(ids) = self.tool.as_mut() {
             ids.push(tok);

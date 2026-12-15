@@ -71,7 +71,28 @@ impl KvCache {
     }
 }
 
+impl Cache {
+    // All KV tensors already contain the second row. Only expose it if the
+    // speculative PAD and audio input are confirmed on the next call.
+    pub(crate) fn retain_first(&mut self) -> Self {
+        debug_assert!(self.states.is_empty());
+        let both = self.clone();
+        self.pos -= 1;
+        for kv in self.attention.values_mut() {
+            kv.used -= 1;
+        }
+        both
+    }
+}
+
 impl Thinker {
+    pub(crate) fn can_pair(&self, cache: &Cache) -> bool {
+        // DeltaNet state cannot be truncated. Avoid the rolling-window cut too.
+        !self.gated_attention
+            && cache.states.is_empty()
+            && cache.attention.len() == n(&self.c, "num_hidden_layers") as usize
+            && cache.attention.values().all(|kv| kv.used <= 4094)
+    }
     pub fn load(dir: &Path) -> Result<Self> {
         let p = dir.join("thinker_mlx");
         let c = config(p.join("config.json"))?;
@@ -314,7 +335,7 @@ impl Thinker {
         let m = Self::gated(&f("up")?, &f("gate")?)?;
         self.w.linear(&format!("{p}.mlp.down_proj"), &m)
     }
-    fn hidden(&self, emb: &A, cache: &mut Cache) -> Result<A> {
+    fn hidden_rows(&self, emb: &A, cache: &mut Cache, rows: i32) -> Result<A> {
         let mut x = emb.as_dtype(D::Bfloat16)?;
         for i in 0..n(&self.c, "num_hidden_layers") {
             let p = format!("language_model.model.layers.{i}");
@@ -331,8 +352,25 @@ impl Thinker {
         cache.pos += x.dim(1);
         let hidden = self
             .w
-            .rms("language_model.model.norm", &x.index((.., -1.., ..)))?;
+            .rms("language_model.model.norm", &x.index((.., -rows.., ..)))?;
         Ok(hidden)
+    }
+    fn hidden(&self, emb: &A, cache: &mut Cache) -> Result<A> {
+        self.hidden_rows(emb, cache, 1)
+    }
+    pub(crate) fn forward_pair(&self, emb: &A, cache: &mut Cache) -> Result<[(A, A); 2]> {
+        ensure!(emb.dim(1) == 2 && self.can_pair(cache));
+        let hidden = self.hidden_rows(emb, cache, 2)?;
+        let logits = self
+            .w
+            .linear(self.output, &hidden)?
+            .as_dtype(D::Float32)?
+            .reshape(&[2, -1])?;
+        logits.eval()?;
+        Ok([
+            (hidden.index((.., 0..1, ..)), logits.index(0)),
+            (hidden.index((.., 1..2, ..)), logits.index(1)),
+        ])
     }
     // Replay and intermediate context chunks advance state without consuming
     // logits. Complete their lazy work in the caller's scheduling slot.

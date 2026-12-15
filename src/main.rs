@@ -367,9 +367,15 @@ fn duplex(a: &Args, model_dir: &Path, system: &str, stop: Arc<AtomicBool>) -> Re
                     (paced.then_some(deadline), frame)
                 };
                 let t = Instant::now();
-                let result = encoder
-                    .step(&frame)
-                    .map(|row| (arrival, frame, row, t.elapsed()));
+                let result = encoder.step(&frame).map(|row| {
+                    (
+                        arrival,
+                        frame,
+                        row,
+                        t.elapsed(),
+                        encoder.preview().map(<[f32]>::to_vec),
+                    )
+                });
                 let failed = result.is_err();
                 if tx.send(result).is_err() || failed {
                     break;
@@ -387,6 +393,7 @@ fn duplex(a: &Args, model_dir: &Path, system: &str, stop: Arc<AtomicBool>) -> Re
     let mut peak_rms = 0f32;
     let mut voice_seen = false;
     let mut drops = 0;
+    let (mut pairs, mut reused) = (0usize, 0usize);
     while !stop.load(Ordering::Acquire) {
         if !live
             && idx >= total
@@ -403,10 +410,10 @@ fn duplex(a: &Args, model_dir: &Path, system: &str, stop: Arc<AtomicBool>) -> Re
         let captured = if let Some((rx, _)) = &encoded {
             match rx.recv_timeout(poll) {
                 Ok(item) => {
-                    let (when, x, row, elapsed) = item?;
+                    let (when, x, row, elapsed, next) = item?;
                     arrival = when;
                     frame = x;
-                    features = Some((row, elapsed));
+                    features = Some((row, elapsed, next));
                     last_capture = Instant::now();
                     if let Some(d) = &device {
                         let lost = d.stats.dropped.load(Ordering::Relaxed);
@@ -503,8 +510,15 @@ fn duplex(a: &Args, model_dir: &Path, system: &str, stop: Arc<AtomicBool>) -> Re
             last = p.played;
         }
         let t = Instant::now();
-        let events = if let Some((row, elapsed)) = features {
-            session.process_encoded(&frame, arrival.unwrap_or(t), &row, elapsed)?
+        let events = if let Some((row, elapsed, next)) = features {
+            let events = if let Some(other) = next.filter(|_| live || idx + 1 < total) {
+                session.process_with_preview(&frame, arrival.unwrap_or(t), &row, elapsed, &other)?
+            } else {
+                session.process_encoded(&frame, arrival.unwrap_or(t), &row, elapsed)?
+            };
+            pairs += session.timing.paired as usize;
+            reused += session.timing.reused as usize;
+            events
         } else if captured {
             session.process_at(&frame, arrival.unwrap_or(t))?
         } else {
@@ -665,6 +679,7 @@ fn duplex(a: &Args, model_dir: &Path, system: &str, stop: Arc<AtomicBool>) -> Re
     }
     report(times);
     backlog.report();
+    eprintln!("Thinker pairs {pairs}, accepted {reused}");
     if !live && tts {
         eprintln!("empty playback frames during reply {stalled}");
         eprintln!(

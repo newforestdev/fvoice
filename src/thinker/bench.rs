@@ -199,3 +199,83 @@ fn cache_retention() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires 4B model and Metal"]
+fn pair_benchmark() -> Result<()> {
+    let lm = Thinker::load(Path::new(&std::env::var("FVOICE_MODEL")?))?;
+    let ids = lm.ids("What is the capital of France? Please answer in one short sentence.")?;
+    let mut seed = Cache::default();
+    lm.tokens(&ids.repeat(5), &mut seed)?;
+    let mut a = seed.clone();
+    let mut b = seed;
+    let x = lm.embed(&ids[0..2])?;
+    let first = x.index((.., 0..1, ..));
+    let second = x.index((.., 1..2, ..));
+    let mut mismatches = 0;
+    for i in 0..30 {
+        let serial = |cache: &mut Cache| -> Result<_> {
+            let t = Instant::now();
+            let rows = [lm.forward(&first, cache)?, lm.forward(&second, cache)?];
+            Ok((rows, t.elapsed().as_secs_f64() * 1000.))
+        };
+        let pair = |cache: &mut Cache| -> Result<_> {
+            let t = Instant::now();
+            let rows = lm.forward_pair(&x, cache)?;
+            Ok((rows, t.elapsed().as_secs_f64() * 1000.))
+        };
+        let ((u, ms), (v, paired)) = if i % 2 == 0 {
+            (serial(&mut a)?, pair(&mut b)?)
+        } else {
+            let r = pair(&mut b)?;
+            (serial(&mut a)?, r)
+        };
+        ensure!(a.pos == b.pos);
+        let mut err = 0.;
+        let mut power = 0.;
+        for j in 0..2 {
+            if best(&u[j].1)? != best(&v[j].1)? {
+                mismatches += 1;
+            }
+            for (&s, &p) in u[j]
+                .1
+                .as_slice::<f32>()
+                .iter()
+                .zip(v[j].1.as_slice::<f32>())
+            {
+                err += ((s - p) as f64).powi(2);
+                power += (s as f64).powi(2);
+            }
+        }
+        if i >= 4 {
+            eprintln!("pair,{i},{ms:.4},{paired:.4},{:.7}", (err / power).sqrt());
+        }
+    }
+    eprintln!(
+        "mismatched argmax {mismatches}/60, pos={} states={}",
+        a.pos,
+        a.states.len()
+    );
+    ensure!(mismatches == 0);
+    // Follow both outcomes with another token to check that rejected KV
+    // slots are overwritten and accepted slots remain visible.
+    let mut rejected = b;
+    let [one, two] = lm.forward_pair(&x, &mut rejected)?;
+    let mut accepted = rejected.retain_first();
+    let single = lm.forward(&first, &mut a)?;
+    ensure!(one.1.as_slice::<f32>() == single.1.as_slice::<f32>());
+    ensure!(rejected.pos == a.pos && accepted.pos == a.pos + 1);
+    let mut reference = a.clone();
+    let replacement = lm.embed(&ids[2..3])?;
+    let normal = lm.forward(&second, &mut a)?;
+    ensure!(two.1.as_slice::<f32>() == normal.1.as_slice::<f32>());
+    for (actual, expected) in [(&mut rejected, &mut reference), (&mut accepted, &mut a)] {
+        for token in [&replacement, &first] {
+            let observed = lm.forward(token, actual)?;
+            let baseline = lm.forward(token, expected)?;
+            ensure!(observed.1.as_slice::<f32>() == baseline.1.as_slice::<f32>());
+            ensure!(actual.pos == expected.pos);
+        }
+    }
+    Ok(())
+}

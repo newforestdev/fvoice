@@ -90,6 +90,11 @@ impl Encoder {
         );
         Ok(y)
     }
+    /// The primed Listener produces two rows without needing the next PCM
+    /// frame. Its second row is still delivered normally on the next step.
+    pub fn preview(&self) -> Option<&[f32]> {
+        self.pending.as_deref()
+    }
     pub fn step(&mut self, pcm: &[f32]) -> Result<Vec<f32>> {
         ensure!(pcm.len() == FRAME);
         if let Some(row) = self.pending.take() {
