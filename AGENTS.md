@@ -1,0 +1,10 @@
+# Working on fvoice
+
+- Read [README.md](README.md) for setup and [OPTIMISATIONS.md](OPTIMISATIONS.md) before proposing performance changes. Search the relevant component and the previous trials, including rejected ones. Older validation reports describe the build at the time of measurement.
+- Target Apple Silicon on macOS Tahoe 26 or later. The usual duplex test uses `--backbone 4b`. The CLI defaults to 9B, which has a different attention implementation. Check the startup messages to confirm which Core ML paths actually loaded.
+- Keep the shipped interface simple. Prefer automatic selection with a tested fallback. Keep experimental toggles and unsuccessful prototypes out of the normal runtime.
+- Preserve causal ordering, one yield decision per real audio frame, cancellation and tool handling. Check the output as well as speed. A missed interruption, truncated answer or silent synthesizer can make a benchmark look faster.
+- For code changes, run `cargo fmt --check` and `cargo test --locked --release`. For inference changes, build with `cargo build --locked --release` and run the relevant [short replays](OPTIMISATIONS.md#how-to-compare-a-change). Ordinary tests skip the model-dependent checks. A 30-minute soak is unnecessary during routine development.
+- Compare like-for-like builds on the same Mac. Record mean frame time, peak and final backlog, playback gaps, first audio and interruption behaviour. Include P95 for context. Distinguish paced replay, unpaced throughput and live microphone results.
+- Update the optimisation record when testing a new approach, even if it is reverted. Include the baseline, hardware, measured result, decision and what would justify another trial. Put a self-contained summary on the shared branch when the detailed work stays local.
+- Keep model weights, compiled bundles, local voices, microphone recordings, live traces and transcripts out of commits. Use `target/` for scratch output. Stage intended files explicitly. Use the provided validation fixtures for shareable results.

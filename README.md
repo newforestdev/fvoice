@@ -1,5 +1,8 @@
 # fvoice
 
+See the [optimisation record](OPTIMISATIONS.md) for current decisions, previous
+experiments and short comparison runs. See [AGENTS.md](AGENTS.md) for contributor guidance.
+
 ## First run on a new Mac
 
 Use an Apple Silicon Mac running macOS Tahoe 26 or later. This setup uses
@@ -127,9 +130,9 @@ Python files under validation are optional upstream comparisons only.
 The original validation baseline on M3 Max 48 GB produced the upstream answer on
 frame 33. The latency pass offers the start bias after four quiet frames following
 sustained speech. While the user is quiet, a frame with spare time can produce one
-additional text token before the first clause. This can change the exact reply.
+additional text token before the first sentence. This can change the exact reply.
 The yield head still receives each real input frame. The extra token must fit within 80 ms including queue age, GPU contention
-and a 20% margin on the recent decode cost. Each clause starts with a copy
+and a 20% margin on the recent decode cost. Each sentence starts with a copy
 of the decoder state conditioned on up to eight reference frames. Audio
 decoding starts at two new codec frames and continues in groups of four. Attention and convolution history carry across groups until the phrase ends. Use `--trace timing.csv` for diagnostics.
 The first PCM measurement is a software timestamp. Acoustic latency requires a separate measurement.
@@ -172,8 +175,8 @@ Thinker and yield times, emitted text tokens and input queue age. Times are
 milliseconds. In normal runs the Thinker includes deferred fusion work.
 Set `FVOICE_PROFILE=1` to synchronize the fusion boundary and log TTS
 conditioning, memory, GPU scheduling, code prediction and delivery. This
-adds synchronization overhead. Live mode reports capture overflow as it
-occurs, queue peaks, callback times and playback starvation transitions.
+adds synchronization overhead. At shutdown live mode reports dropped microphone
+frames, queue peaks, callback times and playback starvation transitions.
 WAV playback advances with processed frames. Check queue age for accumulated
 lag when the engine cannot sustain 12.5 frames/s. File runs also estimate
 playback gaps using the actual arrival time and 24 kHz duration of each PCM
