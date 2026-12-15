@@ -1,0 +1,22 @@
+Using asynchronous Core ML Listener
+Using voice transcript validation/voice.txt
+Using Core ML waveform decoder
+session ready in 16.771s
+frame 37 1, 2, 3, 4, 5, 6,
+first PCM frame 54, elapsed 4.648 s, 2432 ms since last active frame
+7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20.yield to queue flush 37.084µs
+
+frame 126 cancelled 1, played 136320, discarded 28800 samples
+frame 166 1, 2, 3, 4, 5, 6, 7
+first PCM frame 184, elapsed 16.030 s, 97 ms since last active frame
+, 8yield to queue flush 9.5µs
+
+frame 188 cancelled 2, played 5760, discarded 5760 samples
+mean 74.08 ms, max 318.23 ms
+202 frames, ms p50 84.17 p95 122.38 p99 225.98, missed 119 (>80 ms), 13.50 frames/s compute
+backlog peak 1620.3 ms, final 1322.0 ms, net 81.8 ms/s of input, longest late run 166 frames, 18 recoveries
+Thinker pairs 54, accepted 52
+empty playback frames during reply 2
+estimated real-time playback gaps 6 (728.9 ms total)
+peak queued 30720 samples, 0 output starvation transitions
+peak MLX allocation 4.155 GiB

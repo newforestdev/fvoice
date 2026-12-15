@@ -1,0 +1,15 @@
+Using asynchronous Core ML Listener
+Using voice transcript validation/voice.txt
+Using Core ML waveform decoder
+session ready in 16.735s
+frame 31 The capital of France is Paris.
+first PCM frame 40, elapsed 3.731 s, 1823 ms since last active frame
+
+mean 58.48 ms, max 375.81 ms
+125 frames, ms p50 74.60 p95 122.11 p99 165.26, missed 61 (>80 ms), 17.10 frames/s compute
+backlog peak 527.6 ms, final 39.9 ms, net 4.0 ms/s of input, longest late run 49 frames, 35 recoveries
+Thinker pairs 58, accepted 58
+empty playback frames during reply 2
+estimated real-time playback gaps 1 (184.0 ms total)
+peak queued 11520 samples, 0 output starvation transitions
+peak MLX allocation 4.150 GiB
