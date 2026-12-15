@@ -274,6 +274,9 @@ fn duplex(a: &Args, model_dir: &Path, system: &str, stop: Arc<AtomicBool>) -> Re
         a.input()?
     };
     let opening = Instant::now();
+    if live {
+        eprintln!("Starting voice session. Wait for Listening before speaking.");
+    }
     let listener_dir = std::env::var_os("FVOICE_ANE_LISTENER")
         .map(PathBuf::from)
         .or_else(|| {
@@ -393,7 +396,6 @@ fn duplex(a: &Args, model_dir: &Path, system: &str, stop: Arc<AtomicBool>) -> Re
     let mut last_capture = Instant::now();
     let mut peak_rms = 0f32;
     let mut voice_seen = false;
-    let mut drops = 0;
     let (mut pairs, mut reused) = (0usize, 0usize);
     while !stop.load(Ordering::Acquire) {
         if !live
@@ -416,15 +418,6 @@ fn duplex(a: &Args, model_dir: &Path, system: &str, stop: Arc<AtomicBool>) -> Re
                     frame = x;
                     features = Some((row, elapsed, next));
                     last_capture = Instant::now();
-                    if let Some(d) = &device {
-                        let lost = d.stats.dropped.load(Ordering::Relaxed);
-                        if lost > drops {
-                            eprintln!(
-                                "capture overload: {lost} microphone frames dropped in total"
-                            );
-                            drops = lost;
-                        }
-                    }
                     true
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -440,17 +433,6 @@ fn duplex(a: &Args, model_dir: &Path, system: &str, stop: Arc<AtomicBool>) -> Re
             match d.receive(poll) {
                 Ok((when, x)) => {
                     arrival = Some(when);
-                    let lost = d.stats.dropped.load(Ordering::Relaxed);
-                    if lost > drops {
-                        eprintln!(
-                            "capture overload: {} microphone frames dropped (total {lost})",
-                            lost - drops
-                        );
-                        drops = lost;
-                    }
-                    if idx == 0 {
-                        eprintln!("Listening. Speak now, or type context, /cancel or /quit.");
-                    }
                     last_capture = Instant::now();
                     frame = x.map(|v| (v * a.mic_gain).clamp(-1., 1.));
                     true
@@ -478,6 +460,9 @@ fn duplex(a: &Args, model_dir: &Path, system: &str, stop: Arc<AtomicBool>) -> Re
             }
             !tts || bench || Instant::now() >= deadline
         };
+        if live && captured && idx == 0 {
+            eprintln!("Listening. Speak now, or type context, /cancel or /quit.");
+        }
         while let Ok(line) = lines.try_recv() {
             match line.as_str() {
                 "/quit" => stop.store(true, Ordering::Release),

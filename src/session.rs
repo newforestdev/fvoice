@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 pub const HEADER: &str = "<|im_start|>assistant\n<think></think>";
-pub const DEFAULT_SYSTEM:&str="You are a helpful voice assistant. You talk with the user by voice and answer their questions directly.";
+pub const DEFAULT_SYSTEM: &str = "You are a helpful voice assistant. Answer directly. Start with a short, complete sentence. Add detail only when useful.";
 pub fn message(role: &str, text: &str) -> String {
     format!("<|im_start|>{role}\n{text}<|im_end|>")
 }
@@ -301,6 +301,12 @@ struct Preview {
     output: (A, A),
 }
 
+// Four continuous 80 ms frames can be an entire first greeting. Retain
+// the existing confirmation for subsequent turns and the quiet-time gate.
+fn should_prompt(reply: u64, run: usize) -> bool {
+    run >= 5 || (reply == 0 && run >= 4)
+}
+
 pub struct Session {
     preview: Option<Preview>,
     pub timing: Timings,
@@ -361,14 +367,14 @@ impl Session {
         models: Option<&Path>,
     ) -> Result<(Self, Option<crate::listener::ane::Encoder>)> {
         // Load Core ML before the GPU models so compilation cannot evict warmed pages.
-        let listener = Listener::load(dir)?;
+        let opening = std::time::Instant::now();
         let (listener, mut encoder) = match models {
-            Some(path) => (
-                None,
-                Some(crate::listener::ane::Encoder::new(listener, path)?),
-            ),
-            None => (Some(listener), None),
+            Some(path) => (None, Some(crate::listener::ane::Encoder::load(dir, path)?)),
+            None => (Some(Listener::load(dir)?), None),
         };
+        if profiling() {
+            eprintln!("listener ready {:?}", opening.elapsed());
+        }
         let c = config(dir.join("amphionlive.json"))?;
         let pad = n(&c, "pad_id") as u32;
 
@@ -424,6 +430,9 @@ impl Session {
             system.to_owned()
         };
         s.prefill(&message("system", &system))?;
+        if profiling() {
+            eprintln!("thinker ready after {:?}", opening.elapsed());
+        }
         s.worker = reference.map(Worker::new).transpose()?;
         s.warmup(encoder.as_mut())?;
         Ok((s, encoder))
@@ -737,7 +746,7 @@ impl Session {
             self.quiet = 0;
             if !self.active {
                 self.run += 1;
-                self.force |= self.run >= 5
+                self.force |= should_prompt(self.reply, self.run)
             }
         } else {
             self.quiet += 1;
@@ -980,6 +989,13 @@ mod tests {
         assert!(!spare(ms(44), ms(30)));
         assert!(!spare(ms(5), estimate(ms(10), ms(80))));
         assert!(estimate(ms(80), ms(20)) > ms(20));
+    }
+    #[test]
+    fn short_greeting() {
+        assert!(!should_prompt(0, 3));
+        assert!(should_prompt(0, 4));
+        assert!(!should_prompt(1, 4));
+        assert!(should_prompt(1, 5));
     }
     #[test]
     fn sentence_boundaries() {

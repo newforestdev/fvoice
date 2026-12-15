@@ -79,7 +79,8 @@ is generated. An unreadable or empty transcript produces an error.
 
 In live mode allow microphone access. Wait for “Listening” after the first microphone
 frame, then speak. No keyboard input is required. The CLI reports the selected devices,
-initial microphone activity and quiet input. For low levels try `--mic-gain 3`.
+initial microphone activity and quiet input. Dropped microphone frames are counted
+in the shutdown summary. For low levels try `--mic-gain 3`.
 For diagnosis, use headphones and `--no-aec` to compare with echo cancellation off.
 Before speaker playback the microphone passes through without echo suppression.
  Type a line for written context, /cancel to stop
@@ -98,6 +99,11 @@ Bootstrap exports Core ML bundles locally for the default 4B and Qwen Base
 models. Rerun it after replacing weights. Custom paths use Metal for the
 corresponding component. The 9B Listener stays on Metal. See the
 [combined replays](validation/ane-both/README.md).
+
+On first use the Core ML Listener saves its silence history and frontend weights
+in `target/ane24/silence-v1.safetensors` (about 29 MB). This happens before
+microphone capture. Later runs reuse the file and rebuild it if the source
+weights, mel filters or configuration change. Removing the file forces a rebuild.
 
 The project Cargo configuration
 targets macOS 26.0 for Rust and the MLX source build. CMake respects Cargo's

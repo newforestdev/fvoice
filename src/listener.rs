@@ -92,8 +92,24 @@ impl Listener {
             }
             mlx_rs::transforms::eval(w.w.values())?;
         }
+        let mut s = Self::frontend(&p, c, w, relative_keys, packed)?;
+        for _ in 0..n(&root, "encoder_prime_frames") {
+            s.step(&[0.; FRAME])?;
+        }
+        s.ready.clear();
+        s.pcm
+            .extend(vec![0.; FRAME * n(&root, "user_frame_lag") as usize]);
+        Ok(s)
+    }
+    fn frontend(
+        p: &Path,
+        c: Value,
+        w: Weights,
+        relative_keys: Vec<A>,
+        packed: bool,
+    ) -> Result<Self> {
         let fft = FftPlanner::new().plan_fft_forward(512);
-        let mut s = Self {
+        Ok(Self {
             w,
             relative_keys,
             packed,
@@ -110,14 +126,7 @@ impl Listener {
             seen: 0,
             buffers: HashMap::new(),
             ready: VecDeque::new(),
-        };
-        for _ in 0..n(&root, "encoder_prime_frames") {
-            s.step(&[0.; FRAME])?;
-        }
-        s.ready.clear();
-        s.pcm
-            .extend(vec![0.; FRAME * n(&root, "user_frame_lag") as usize]);
-        Ok(s)
+        })
     }
     fn mel(&mut self, count: usize) -> Result<A> {
         self.power.clear();
