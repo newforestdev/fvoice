@@ -343,8 +343,9 @@ fn duplex(a: &Args, model_dir: &Path, system: &str, stop: Arc<AtomicBool>) -> Re
         let mut receive = device.as_mut().map(|d| d.detach_input());
         let gain = a.mic_gain;
         let pcm = std::mem::take(&mut input);
-        // A rendezvous permits only one in-flight frame beyond the consumer.
-        let (tx, rx) = mpsc::sync_channel(0);
+        // Queue the paired second row so the encoder can start the next
+        // pair while the Thinker runs. Input capture remains paced.
+        let (tx, rx) = mpsc::sync_channel(1);
         let handle = thread::spawn(move || {
             for i in 0.. {
                 let (arrival, frame) = if let Some(next) = receive.as_mut() {
