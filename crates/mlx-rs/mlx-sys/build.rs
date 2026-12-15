@@ -100,88 +100,6 @@ fn link_prebuilt(prebuilt_dir: &PathBuf) {
     copy_metallib_to_target_dir(&metallib);
 }
 
-/// Patch the MLX source files to work around macOS Tahoe beta issues
-fn patch_metal_version(out_dir: &PathBuf) {
-    // Patch device.cpp to force Metal 3.2
-    let device_cpp = out_dir.join("build/_deps/mlx-src/mlx/backend/metal/device.cpp");
-    if device_cpp.exists() {
-        if let Ok(content) = fs::read_to_string(&device_cpp) {
-            if !content.contains("// PATCHED: Force Metal 3.2") {
-                let old_code = r#"auto get_metal_version() {
-  auto get_metal_version_ = []() {
-    if (__builtin_available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)) {
-      return MTL::LanguageVersion4_0;
-    } else if (__builtin_available(macOS 15, iOS 18, tvOS 18, visionOS 2, *)) {
-      return MTL::LanguageVersion3_2;
-    } else {
-      return MTL::LanguageVersion3_1;
-    }
-  };
-  static auto metal_version_ = get_metal_version_();
-  return metal_version_;
-}"#;
-
-                let new_code = r#"// PATCHED: Force Metal 3.2 to work around Xcode beta Metal 4.0 issues
-auto get_metal_version() {
-  auto get_metal_version_ = []() {
-    // Force Metal 3.2 - Metal 4.0 not supported in current Xcode beta
-    if (__builtin_available(macOS 15, iOS 18, tvOS 18, visionOS 2, *)) {
-      return MTL::LanguageVersion3_2;
-    } else {
-      return MTL::LanguageVersion3_1;
-    }
-  };
-  static auto metal_version_ = get_metal_version_();
-  return metal_version_;
-}"#;
-
-                if content.contains(old_code) {
-                    let patched = content.replace(old_code, new_code);
-                    if fs::write(&device_cpp, patched).is_ok() {
-                        println!("cargo:warning=Patched MLX device.cpp to force Metal 3.2");
-                    }
-                }
-            }
-        }
-    }
-
-    // Patch device.h to disable NAX (uses __builtin_available for macOS 26.2)
-    let device_h = out_dir.join("build/_deps/mlx-src/mlx/backend/metal/device.h");
-    if device_h.exists() {
-        if let Ok(content) = fs::read_to_string(&device_h) {
-            if !content.contains("// PATCHED: Disable NAX") {
-                let old_code = r#"inline bool is_nax_available() {
-  auto _check_nax = []() {
-    bool can_use_nax = false;
-    if (__builtin_available(
-            macOS 26.2, iOS 26.2, tvOS 26.2, visionOS 26.2, *)) {
-      can_use_nax = true;
-    }
-    can_use_nax &=
-        metal::device(mlx::core::Device::gpu).get_architecture_gen() >= 17;
-    return can_use_nax;
-  };
-  static bool is_nax_available_ = _check_nax();
-  return is_nax_available_;
-}"#;
-
-                let new_code = r#"// PATCHED: Disable NAX - __builtin_available for macOS 26.2 causes link errors
-inline bool is_nax_available() {
-  // NAX is not available on current Xcode beta
-  return false;
-}"#;
-
-                if content.contains(old_code) {
-                    let patched = content.replace(old_code, new_code);
-                    if fs::write(&device_h, patched).is_ok() {
-                        println!("cargo:warning=Patched MLX device.h to disable NAX");
-                    }
-                }
-            }
-        }
-    }
-}
-
 fn build_from_source() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let build_dir = out_dir.join("build");
@@ -217,11 +135,8 @@ fn build_from_source() {
 
     cmake_args.push("-DCMAKE_METAL_COMPILER=/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/metal".to_string());
 
-    // Honor MLX_MACOSX_DEPLOYMENT_TARGET if set (e.g. "14.0" for macOS 14
-    // targets like the mini4 host), otherwise default to 15.0 for parity
-    // with the upstream prebuilt artifacts. MLX upstream supports >= 14.0.
     let deployment_target =
-        std::env::var("MLX_MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "15.0".to_string());
+        std::env::var("MLX_MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "26.0".to_string());
     cmake_args.push(format!("-DCMAKE_OSX_DEPLOYMENT_TARGET={deployment_target}"));
 
     std::env::set_var("MACOSX_DEPLOYMENT_TARGET", &deployment_target);
@@ -235,16 +150,14 @@ fn build_from_source() {
         panic!("CMake configure failed");
     }
 
-    // Apply Metal version patch after CMake fetches the sources
-    patch_metal_version(&out_dir);
-
     let status = Command::new("cmake")
         .args([
             "--build",
             &build_dir.to_string_lossy(),
             "--config",
             "Release",
-            "-j",
+            "--parallel",
+            &env::var("NUM_JOBS").unwrap_or_else(|_| "4".into()),
         ])
         .status()
         .expect("Failed to run cmake build");
@@ -296,11 +209,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MLX_PREBUILT_PATH");
     println!("cargo:rerun-if-env-changed=MLX_MACOSX_DEPLOYMENT_TARGET");
 
-    // Honor MLX_MACOSX_DEPLOYMENT_TARGET if set (e.g. "14.0" for macOS 14
-    // targets like the mini4 host), otherwise default to 15.0 for parity
-    // with the upstream prebuilt artifacts.
     let deployment_target =
-        std::env::var("MLX_MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "15.0".to_string());
+        std::env::var("MLX_MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "26.0".to_string());
     std::env::set_var("MACOSX_DEPLOYMENT_TARGET", &deployment_target);
     println!("cargo:rustc-link-arg=-mmacosx-version-min={deployment_target}");
 

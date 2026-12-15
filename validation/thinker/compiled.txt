@@ -1,0 +1,12 @@
+load through first prefill 10.015769083s, 14 tokens
+prefill: mean=483.573ms p50=486.331ms p95=490.741ms rate=2.07/s
+decode: mean=104.233ms p50=104.616ms p95=112.246ms rate=9.59/s
+ids [271, 760, 6511, 314, 9338, 369, 11751, 13, 248046, 248044, 248045, 74455, 198, 248068, 248069, 760, 6511, 314, 9338, 369, 11751, 13, 248046, 248044, 32850, 477, 579, 1118, 19820, 10903, 17313]
+decode MLX bytes active=5095141632 cached=80076212 peak=5165406528
+delta: mean=27.943ms p50=27.734ms p95=29.260ms rate=35.79/s
+attention: mean=7.108ms p50=7.251ms p95=7.518ms rate=140.69/s
+mlp: mean=56.795ms p50=56.474ms p95=60.146ms rate=17.61/s
+head: mean=11.786ms p50=12.007ms p95=12.220ms rate=84.85/s
+249 affine projections, 3967811584 packed bytes + 495976448 scale/bias bytes
+affine: mean=89.477ms p50=90.111ms p95=97.772ms rate=11.18/s
+packed u32 read + sum: mean=76.055ms p50=74.295ms p95=81.042ms rate=13.15/s

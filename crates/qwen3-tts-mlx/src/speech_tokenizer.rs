@@ -31,14 +31,14 @@ pub struct CausalConv1d {
 
 /// One stream per utterance. The speech decoder visits convolution layers in
 /// fixed order. Each slot holds only the receptive field of its own layer.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct DecoderState {
     offset: i32,
     kv: Vec<Option<(Array, Array)>>,
     conv: ConvHistory,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ConvHistory {
     tails: Vec<Array>,
     next: usize,
@@ -71,20 +71,14 @@ impl CausalConv1d {
 // ============================================================================
 
 pub struct CausalConvTranspose1d {
-    pub conv_t: nn::ConvTranspose1d,
-    pub trim_right: i32,
+    phases: CausalConv1d,
     stride: i32,
 }
 
 impl CausalConvTranspose1d {
     fn forward(&mut self, x: &Array, history: &mut ConvHistory) -> Result<Array> {
-        // Replay just the input positions whose kernels overlap this chunk.
-        // Trimming each chunk independently would discard those contributions.
-        let prior = (self.trim_right + self.stride - 1) / self.stride;
-        let input = history.prepend(x, prior)?;
-        let y = self.conv_t.forward(&input)?;
-        let start = prior * self.stride;
-        Ok(y.index((.., start..start + x.dim(1) * self.stride, ..)))
+        let y = self.phases.forward(x, history)?;
+        Ok(y.reshape(&[x.dim(0), x.dim(1) * self.stride, -1])?)
     }
 }
 
@@ -408,6 +402,8 @@ impl SpeechTokenizerDecoder {
         h = self.pre_transformer_norm.forward(&h)?;
         h = self.pre_transformer_output_proj.forward(&h)?;
         Self::debug_tensor("output_proj", &h);
+        // Start GPU work while the host builds the upsampling and convolution graphs.
+        mlx_rs::transforms::async_eval([&h])?;
 
         // Step 4: ConvNeXt upsample
         for i in 0..self.upsample_convs.len() {
@@ -422,6 +418,7 @@ impl SpeechTokenizerDecoder {
         for (i, block) in self.decoder_blocks.iter_mut().enumerate() {
             h = block.forward(&h, history)?;
             Self::debug_tensor(&format!("decoder_block_{i}"), &h);
+            mlx_rs::transforms::async_eval([&h])?;
         }
         h = self.final_snake.forward(&h)?;
         Self::debug_tensor("final_snake", &h);
@@ -430,7 +427,6 @@ impl SpeechTokenizerDecoder {
 
         // Clamp to [-1, 1] via tanh
         h = mlx_rs::ops::tanh(&h)?;
-        eval(std::iter::once(&h))?;
 
         let h = h.reshape(&[-1])?;
         eval(std::iter::once(&h))?;
@@ -506,12 +502,9 @@ fn get_weight(weights: &HashMap<String, Array>, key: &str) -> Result<Array> {
         .ok_or_else(|| Error::WeightNotFound(key.to_string()))
 }
 
+// Materialize the decoder layout once so each streamed chunk reuses packed kernels.
 fn transpose_conv_weight(w: &Array) -> Result<Array> {
-    Ok(w.transpose_axes(&[0, 2, 1])?)
-}
-
-fn transpose_conv_t_weight(w: &Array) -> Result<Array> {
-    Ok(w.transpose_axes(&[1, 2, 0])?)
+    Ok(w.transpose_axes(&[0, 2, 1])?.contiguous()?)
 }
 
 fn load_causal_conv1d(
@@ -548,23 +541,38 @@ fn load_causal_conv_transpose1d(
 ) -> Result<CausalConvTranspose1d> {
     let w = get_weight(weights, &format!("{prefix}.conv.weight"))?;
     let b = get_weight(weights, &format!("{prefix}.conv.bias"))?;
-    let w = transpose_conv_t_weight(&w)?;
+    let (input, output, kernel) = (w.dim(0), w.dim(1), w.dim(2));
+    if stride <= 0 || kernel <= 0 {
+        return Err(Error::Model(format!(
+            "invalid kernel {kernel} or stride {stride} at {prefix}"
+        )));
+    }
+    let taps = (kernel + stride - 1) / stride;
+    let padding = taps * stride - kernel;
+    let w = if padding > 0 {
+        let zeros = mlx_rs::ops::zeros_dtype(&[input, output, padding], w.dtype())?;
+        concatenate_axis(&[&w, &zeros], 2)?
+    } else {
+        w
+    };
 
-    let out_ch = w.dim(0) as i32;
-    let kernel_size = w.dim(1) as i32;
-    let in_ch = w.dim(2) as i32;
-
-    let mut conv_t = nn::ConvTranspose1dBuilder::new(in_ch, out_ch, kernel_size)
-        .stride(stride)
-        .build()?;
-    conv_t.weight = Param::new(w);
-    conv_t.bias = Param::new(Some(b));
-
-    // Causal ConvTranspose1d: trim excess = kernel_size - stride from right
-    let trim_right = kernel_size - stride;
+    // Each input position produces stride adjacent samples. Phase p uses
+    // tap p from the current input and tap p + stride from the previous one.
+    // Conv1d reads oldest first, so reverse the groups, preserving phase order.
+    let groups: Vec<_> = (0..taps)
+        .rev()
+        .map(|i| w.index((.., .., i * stride..(i + 1) * stride)))
+        .collect();
+    let packed = concatenate_axis(&groups, 2)?
+        .reshape(&[input, output, taps, stride])?
+        .transpose_axes(&[3, 1, 2, 0])?
+        .contiguous()?
+        .reshape(&[stride * output, taps, input])?;
+    let mut conv = nn::Conv1dBuilder::new(input, stride * output, taps).build()?;
+    conv.weight = Param::new(packed);
+    conv.bias = Param::new(Some(mlx_rs::ops::tile(&b, &[stride])?));
     Ok(CausalConvTranspose1d {
-        conv_t,
-        trim_right,
+        phases: CausalConv1d { conv, pad: taps - 1 },
         stride,
     })
 }

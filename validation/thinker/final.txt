@@ -1,0 +1,12 @@
+load through first prefill 10.011804375s, 14 tokens
+prefill: mean=476.321ms p50=472.830ms p95=483.248ms rate=2.10/s mean_gpu_wait=1.083us
+decode: mean=98.527ms p50=97.269ms p95=103.903ms rate=10.15/s mean_gpu_wait=0.336us
+ids [271, 760, 6511, 314, 9338, 369, 11751, 13, 248046, 248044, 248045, 74455, 198, 248068, 248069, 760, 6511, 314, 9338, 369, 11751, 13, 248046, 248044, 32850, 477, 579, 1118, 19820, 10903, 17313]
+decode MLX bytes active=5095141632 cached=79013428 peak=5164487104
+delta: mean=26.013ms p50=25.509ms p95=27.990ms rate=38.44/s mean_gpu_wait=0.244us
+attention: mean=5.697ms p50=5.594ms p95=6.772ms rate=175.53/s mean_gpu_wait=0.125us
+mlp: mean=52.736ms p50=51.872ms p95=59.223ms rate=18.96/s mean_gpu_wait=0.506us
+head: mean=9.762ms p50=9.632ms p95=10.479ms rate=102.44/s mean_gpu_wait=0.298us
+249 affine projections, 3967811584 packed bytes + 495976448 scale/bias bytes
+affine: mean=77.876ms p50=77.655ms p95=80.330ms rate=12.84/s mean_gpu_wait=0.562us
+packed u32 read + sum: mean=69.791ms p50=68.542ms p95=73.820ms rate=14.33/s mean_gpu_wait=0.521us

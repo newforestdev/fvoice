@@ -46,6 +46,7 @@ fn resolve_language_id(talker_config: &TalkerConfig, language: &str) -> Result<u
 /// Holds all state needed for step-by-step autoregressive generation.
 /// Used by `StreamingSession` to generate audio in chunks.
 pub struct GenerationState {
+    pub predictor_time: std::time::Duration,
     logits: Array,
     hidden: Array,
     penalty_mask: RepetitionPenaltyMask,
@@ -81,6 +82,25 @@ impl GenerationState {
         tts_config: &Qwen3TtsConfig,
         seed: u64,
     ) -> Result<Self> {
+        Self::clone_icl_scheduled(
+            talker, target, reference, codec_embedding, speaker, codec_prefix,
+            gen_config, tts_config, seed, |_| Ok(()),
+        )
+    }
+
+    /// Allow the host to finish pending layers and yield the GPU during prefill.
+    pub fn clone_icl_scheduled(
+        talker: &mut Talker,
+        target: &[u32],
+        reference: &[u32],
+        codec_embedding: Option<&Array>,
+        speaker: &Array,
+        codec_prefix: &[u32],
+        gen_config: &GenerationConfig,
+        tts_config: &Qwen3TtsConfig,
+        seed: u64,
+        checkpoint: impl FnMut(&Array) -> Result<()>,
+    ) -> Result<Self> {
         let eos_token = tts_config.talker_config.codec_eos_token_id;
         let pad_id = tts_config.talker_config.codec_pad_id;
         let rng_key = Some(SamplingKey::new(seed)?);
@@ -111,7 +131,7 @@ impl GenerationState {
                 ids.len(),
             )
         };
-        let (logits, hidden) = talker.forward_step(input)?;
+        let (logits, hidden) = talker.forward_checked(input, checkpoint)?;
         let logits = logits.index((.., -1.., ..));
         let hidden = hidden.index((.., -1.., ..));
         eval([&logits, &hidden])?;
@@ -124,6 +144,7 @@ impl GenerationState {
         let penalty_mask = RepetitionPenaltyMask::new(vocab_size, gen_config.repetition_penalty)?;
 
         Ok(Self {
+            predictor_time: std::time::Duration::ZERO,
             logits,
             hidden,
             penalty_mask,
@@ -217,9 +238,11 @@ impl GenerationState {
             let hidden_slice = self.hidden.index((.., -1.., ..));
             let code0_arr = Array::from_slice(&[token0 as i32], &[1, 1]);
             let code0_embed = talker.codec_embedding.forward(&code0_arr)?;
+            let predict = std::time::Instant::now();
             let sub_codes = talker
                 .code_predictor
                 .generate_codes(&hidden_slice, &code0_embed)?;
+            self.predictor_time += predict.elapsed();
 
             let mut frame = [self.pad_id; 16];
             frame[0] = token0;
@@ -242,7 +265,8 @@ impl GenerationState {
             let result = talker.forward_step(input_embed)?;
             self.logits = result.0;
             self.hidden = result.1;
-            // No eval — let lazy graph build up for next iteration's sampling.
+            // Finish the talker step inside the current codec scheduling slot.
+            eval([&self.logits, &self.hidden])?;
 
             self.step += 1;
 

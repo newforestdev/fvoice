@@ -1,0 +1,65 @@
+Using voice transcript validation/voice.txt
+tts loaded MLX bytes active=93212 cached=92928 peak=186100
+conditioned MLX bytes active=340743516 cached=269308264 peak=559179408
+encoders released MLX bytes active=132725724 cached=269308264 peak=559179408
+tts load=161.040292ms conditioning=572.799583ms
+tts prefill wait_ms=0.001 hold_ms=1674.887
+tts codec wait_ms=0.000 hold_ms=152.836
+tts codec wait_ms=0.000 hold_ms=43.043
+tts waveform wait_ms=0.000 hold_ms=55.192
+tts delivery=250ns
+tts predictor total=167.519333ms
+session ready in 20.816s
+frame 32 The capital of France is Paris.tts prefill wait_ms=109.710 hold_ms=2295.388
+tts codec wait_ms=1995.579 hold_ms=1573.219
+tts codec wait_ms=1456.859 hold_ms=58.934
+tts waveform wait_ms=606.858 hold_ms=1649.575
+tts delivery=875ns
+
+first PCM frame 43, elapsed 24.500 s, 13921 ms since last active frame
+tts codec wait_ms=1354.404 hold_ms=205.809
+tts codec wait_ms=849.505 hold_ms=38.479
+tts codec wait_ms=105.710 hold_ms=41.022
+tts codec wait_ms=166.406 hold_ms=45.317
+tts waveform wait_ms=109.298 hold_ms=228.967
+tts delivery=1.167µs
+tts codec wait_ms=169.788 hold_ms=45.419
+tts codec wait_ms=112.906 hold_ms=52.223
+tts codec wait_ms=178.578 hold_ms=51.518
+tts codec wait_ms=114.681 hold_ms=50.555
+tts waveform wait_ms=177.751 hold_ms=72.198
+tts delivery=1.334µs
+tts codec wait_ms=106.977 hold_ms=48.099
+tts codec wait_ms=169.951 hold_ms=50.642
+tts codec wait_ms=113.200 hold_ms=46.990
+tts codec wait_ms=177.717 hold_ms=49.311
+tts waveform wait_ms=109.365 hold_ms=72.551
+tts delivery=792ns
+tts codec wait_ms=171.547 hold_ms=49.189
+tts codec wait_ms=107.600 hold_ms=49.772
+tts codec wait_ms=176.983 hold_ms=49.031
+tts codec wait_ms=108.579 hold_ms=46.051
+tts waveform wait_ms=170.521 hold_ms=68.136
+tts delivery=833ns
+tts codec wait_ms=114.527 hold_ms=46.909
+tts codec wait_ms=180.803 hold_ms=53.677
+tts codec wait_ms=113.856 hold_ms=49.460
+tts codec wait_ms=180.781 hold_ms=62.388
+tts waveform wait_ms=121.650 hold_ms=68.817
+tts delivery=3.792µs
+tts codec wait_ms=173.671 hold_ms=39.462
+tts codec wait_ms=106.042 hold_ms=48.841
+tts codec wait_ms=174.177 hold_ms=49.808
+tts codec wait_ms=108.829 hold_ms=51.530
+tts waveform wait_ms=171.112 hold_ms=67.337
+tts delivery=1.25µs
+tts codec wait_ms=109.017 hold_ms=47.832
+tts codec wait_ms=170.335 hold_ms=1.074
+tts waveform wait_ms=110.890 hold_ms=44.979
+tts delivery=1.583µs
+tts predictor total=1.510361793s
+
+79 frames, ms p50 176.07 p95 3003.85 p99 4290.71, missed 79 (>80 ms), 2.46 frames/s compute
+empty playback frames during reply 8
+peak queued 7680 samples, 0 output starvation transitions
+peak MLX allocation 9.354 GiB

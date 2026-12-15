@@ -10,7 +10,7 @@ use mlx_rs::{
     ops::indexing::IndexOp,
     ops::zeros,
     quantization::MaybeQuantized,
-    transforms::eval,
+    transforms::{async_eval, eval},
     Array,
 };
 
@@ -352,9 +352,11 @@ impl CodePredictor {
         let prefill_input =
             mlx_rs::ops::concatenate_axis(&[&proj_hidden, &proj_code0], 1)?;
 
-        // Reset persistent KV caches (avoids re-allocation each step)
+        // Each frame uses two prefill positions and fourteen autoregressive steps.
         if self.caches.is_empty() {
-            self.caches = (0..self.layers.len()).map(|_| KVCache::new()).collect();
+            self.caches = (0..self.layers.len())
+                .map(|_| KVCache::with_step(16))
+                .collect();
         } else {
             for cache in &mut self.caches {
                 cache.reset();
@@ -370,14 +372,14 @@ impl CodePredictor {
         use mlx_rs::ops::indexing::IndexOp;
         let last_normed = normed.index((.., -1.., ..));
         let logits = self.lm_heads[0].forward(&last_normed)?;
-        // Single eval: triggers prefill + norm + logits + argmax in one GPU dispatch
         let token = mlx_rs::ops::indexing::argmax_axis(&logits.squeeze()?, -1, None)?;
-        eval(std::iter::once(&token))?;
-        codes.push(token.item::<u32>());
+        codes.push(token);
 
-        // Autoregressive for codebooks 2-15: one eval per group (down from 3)
+        // Keep each argmax on device as the index for the next embedding.
         for g in 1..15 {
-            let token_arr = Array::from_slice(&[codes[g - 1] as i32], &[1, 1]);
+            // Submit now so the CPU can build the next step while the GPU runs.
+            async_eval([&codes[g - 1]])?;
+            let token_arr = codes[g - 1].reshape(&[1, 1])?;
             let embed = self.codec_embeddings[g - 1].forward(&token_arr)?;
             let mut current_input = self.project_mtp(&embed)?;
             if let Some(bias) = &self.mtp_proj_bias {
@@ -387,15 +389,15 @@ impl CodePredictor {
             for (layer, cache) in self.layers.iter_mut().zip(self.caches.iter_mut()) {
                 current_input = layer.forward(&current_input, None, cache)?;
             }
-            // Build full lazy graph: layers + norm + head + argmax → single eval
             let normed = self.norm.forward(&current_input)?;
             let logits = self.lm_heads[g].forward(&normed)?;
             let token = mlx_rs::ops::indexing::argmax_axis(&logits.squeeze()?, -1, None)?;
-            eval(std::iter::once(&token))?;
-            codes.push(token.item::<u32>());
+            codes.push(token);
         }
 
-        Ok(codes)
+        // Wait once per frame before reading the fifteen codebook IDs.
+        eval(&codes)?;
+        Ok(codes.iter().map(|token| token.item::<u32>()).collect())
     }
 }
 
@@ -450,6 +452,14 @@ impl Talker {
         &mut self,
         input_embeds: Array, // [B, L, hidden_size] — takes ownership, no clone needed
     ) -> Result<(Array, Array)> {
+        self.forward_checked(input_embeds, |_| Ok(()))
+    }
+
+    pub(crate) fn forward_checked(
+        &mut self,
+        input_embeds: Array,
+        mut checkpoint: impl FnMut(&Array) -> Result<()>,
+    ) -> Result<(Array, Array)> {
         let l = input_embeds.dim(1);
         let mut h = input_embeds;
 
@@ -465,8 +475,13 @@ impl Talker {
             None
         };
 
-        for (layer, cache) in self.layers.iter_mut().zip(self.caches.iter_mut()) {
+        let depth = self.layers.len();
+        for (i, (layer, cache)) in self.layers.iter_mut().zip(self.caches.iter_mut()).enumerate() {
             h = layer.forward(&h, mask.as_ref(), cache)?;
+            // Include an early handoff for the prompt embedding work.
+            if i + 1 < depth && (i == 2 || (i + 1) % 7 == 0) {
+                checkpoint(&h)?;
+            }
         }
 
         let normed = self.norm.forward(&h)?;

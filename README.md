@@ -1,7 +1,14 @@
 # fvoice
 
-Run from this directory on Apple Silicon. Keep mlx.metallib beside speech.
-The default paths use the adjacent AmphionLive/mac/models bundle and models/qwen-base.
+Run from this directory on Apple Silicon with macOS Tahoe 26 or newer. Keep mlx.metallib beside speech.
+The default paths use the adjacent `AmphionLive/mac/models` bundle and
+`models/qwen-base`. If the Amphion bundle is absent, the CLI also checks
+`../fvoice-models/AmphionLive-1.0-9B-MLX-4bit`. 9B is the default.
+Pass `--backbone 4b` to use the installed `AmphionLive-1.0-4B-MLX-4bit`
+bundle in either location, including its tokenizer and duplex heads.
+Alternatively, `--model-dir PATH` selects a bundle directly and detects the
+architecture from its configuration. Both use the same Qwen Base voice model.
+
 The sample voice is synthetic macOS speech. For your own reference, use
 `--voice-ref voices/voice.wav`. The CLI automatically reads `voices/voice.txt`.
 An explicit `--voice-text FILE` overrides this lookup. If neither is present, Qwen
@@ -15,6 +22,7 @@ is generated. An unreadable or empty transcript produces an error.
 ./target/release/speech chat
 ./target/release/speech encode --input validation/question.wav --output encoder.npy
 ./target/release/speech tts --text 'Hello there.' --voice-ref validation/voice.wav --voice-text validation/voice.txt --output hello.wav
+./target/release/speech bench --backbone 4b --input validation/question.wav --frames 127
 ./target/release/speech bench --input validation/question.wav --frames 127 --trace timing.csv
 ```
 
@@ -33,7 +41,10 @@ The session API is in src/session.rs. Acknowledge incremental played sample coun
 and flush the host playback queue on Cancelled. Attention retains the initial 128 positions
 and a rolling suffix after 4096 positions.
 
-Run `./bootstrap.sh` to build the release binary. The MLX bindings and Qwen
+Run `./bootstrap.sh` to build the release binary. The project Cargo configuration
+targets macOS 26.0 for Rust and the MLX source build. CMake respects Cargo's
+job count, so `cargo build --release --locked -j 4` also limits native
+compilation on memory-constrained machines. The MLX bindings and Qwen
 Base implementation live in [crates](crates/README.md). No separate OminiX
 checkout or patch is required. For a fresh native build install CMake and Xcode
 with the Metal compiler. CMake fetches Apple MLX v0.32.0. Alternatively set
@@ -43,7 +54,7 @@ with the Metal compiler. CMake fetches Apple MLX v0.32.0. Alternatively set
 and personal voices are excluded from Git.
 
 Run `cargo test --release` for unit tests. With Metal and the local Qwen model,
-run `cargo test --release --test decoder_stream -- --ignored --nocapture` to
+run `cargo test --release --test decoder_stream -- --ignored --nocapture --test-threads=1` to
 compare streaming output with a continuous decode, including a one-frame tail.
 The Qwen checkpoint is mlx-community/Qwen3-TTS-12Hz-0.6B-Base-4bit at revision
 0d6bb6fe33f92d47a507e23b9148940e8366ab5b. The executable runs offline.
@@ -53,8 +64,97 @@ The original validation baseline on M3 Max 48 GB produced the upstream answer on
 frame 33. The latency pass offers the start bias after four quiet frames following
 sustained speech. While the user is quiet, a frame with spare time can produce one
 additional text token before the first clause. This can change the exact reply.
-The yield head still receives each real input frame. Audio decoding starts at two
-codec frames and continues in groups of four. Attention and convolution history carry across groups until the phrase ends. Use `--trace timing.csv` for diagnostics.
-The first PCM measurement is a software timestamp, not acoustic latency.
-Live microphone and AEC, voice similarity, a 30-minute soak and M1 Pro performance
-remain unverified. The test runs do not establish all Phase 1 targets.
+The yield head still receives each real input frame. The extra token must fit within 80 ms including queue age, GPU contention
+and a 20% margin on the recent decode cost. Each clause starts with a copy
+of the decoder state conditioned on up to eight reference frames. Audio
+decoding starts at two new codec frames and continues in groups of four. Attention and convolution history carry across groups until the phrase ends. Use `--trace timing.csv` for diagnostics.
+The first PCM measurement is a software timestamp. Acoustic latency requires a separate measurement.
+
+Before opening capture, the session runs a silent encoder step, a single-token
+decode, the yield head and an assistant header on copies of the model state.
+Voice mode also primes both decoder chunk sizes. The extra startup time moves
+first-use costs ahead of the microphone. The [scheduling results](validation/scheduling.md)
+include prewarming time, backlog and estimated gaps between PCM blocks.
+
+A waiting capture frame can take the GPU between groups of TTS prefill layers.
+When playback is running low, the worker can produce two codec steps per turn
+if the first finishes in under 40 ms. It checks cancellation between steps.
+The waveform chunk sizes and voice settings stay the same.
+
+## Performance checks
+
+The [4B duplex measurements](validation/duplex.md) use the recorded
+question and synthetic voice. The GPU Listener was faster than the
+experimental CPU worker on the M1. The isolated CPU contention test
+is still available for hardware comparisons.
+
+```sh
+./target/release/speech bench --backbone 4b --input validation/question.wav --frames 127 --voice-ref validation/voice.wav --output gpu.wav --trace gpu.csv
+FVOICE_MODEL=../fvoice-models/AmphionLive-1.0-4B-MLX-4bit cargo test --release --lib listener_contention -- --ignored --nocapture
+```
+
+Bench runs as fast as possible. The trace measures completion intervals including
+time waiting for CPU work. Simulated input backlog after each frame is
+`max(0, previous_backlog_ms + frame_ms - 80)`. A fast frame can pay down
+existing lag. Time saved before a slowdown cannot offset a future delay.
+Live and paced WAV runs instead measure how late each completion is relative
+to capture or scheduled arrival plus 80 ms. Their frame timings cover the
+session processing call, with input age tracked separately. The 2 s and 10 s
+columns average the latest 25 and 125 input frames, using available frames
+during startup. A recovery means backlog returned to zero.
+
+`--trace FILE` adds per-frame GPU wait and hold times, Listener, fusion,
+Thinker and yield times, emitted text tokens and input queue age. Times are
+milliseconds. In normal runs the Thinker includes deferred fusion work.
+Set `FVOICE_PROFILE=1` to synchronize the fusion boundary and log TTS
+conditioning, memory, GPU scheduling, code prediction and delivery. This
+adds synchronization overhead. Live mode reports capture overflow as it
+occurs, queue peaks, callback times and playback starvation transitions.
+WAV playback advances with processed frames. Check queue age for accumulated
+lag when the engine cannot sustain 12.5 frames/s. File runs also estimate
+playback gaps using the actual arrival time and 24 kHz duration of each PCM
+block. This clock starts at the first block of each reply and excludes silence
+between replies. The output WAV still contains only the generated samples.
+
+The [Listener and yield measurements](validation/listener-yield.md) cover both
+4B and 9B on the M1. GPU listening uses FP16 projection weights and FP32
+accumulation. The yield head reuses the previous nine key/value pairs at each
+layer. Weights on disk are unchanged.
+
+For optional system sampling, compile the [monitor](validation/monitor.swift)
+once and run the benchmark through it. Use a new CSV filename on each run.
+It samples GPU utilisation, thermal state, memory pressure, compression and
+swap once a second. The speech engine requires no monitor or elevated access.
+
+```sh
+swiftc -O validation/monitor.swift -o target/monitor
+target/monitor system.csv ./target/release/speech bench --backbone 4b --input validation/question.wav --frames 127 --voice-ref validation/voice.wav --output gpu.wav --trace gpu.csv
+```
+
+DeltaNet uses one Metal dispatch per 128-wide layer for both prefill and
+single-token decode. Each pair of value heads reads a shared query and key.
+Attention
+grows its KV buffers in 128-position blocks. The context and absolute RoPE
+positions are unchanged. The source build uses MLX's own Metal version and
+hardware checks. For a build directory left over from the old Tahoe beta
+workaround, run `cargo clean -p mlx-sys --release` once before bootstrap
+if the generated MLX device.cpp still contains `PATCHED: Force Metal 3.2`.
+
+Run hardware tests serially with the model path set.
+
+```sh
+export FVOICE_MODEL=../fvoice-models/AmphionLive-1.0-9B-MLX-4bit
+# Isolated decode, prefill, layer timings, native INT4 and memory
+cargo test --release --lib thinker_benchmark -- --ignored --nocapture
+# All hardware tests and microbenchmarks in the library
+cargo test --release --lib -- --ignored --test-threads=1 --nocapture
+cargo test --release --test replay -- --ignored --nocapture
+```
+
+The replay defaults to a 60-second development check. Set
+`FVOICE_REPLAY_SECONDS=1800` for a 30-minute run. It reports processed
+frames, late completions and MLX memory every minute. It preserves input order
+when overloaded. A passing test confirms synthesis and completion. Compare
+the processed count with 750 per minute and inspect late frames to assess real time.
+See the [Thinker benchmark](validation/thinker.md) and the [earlier M1
+measurements](validation/m1.md) for observed limits.

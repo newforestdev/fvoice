@@ -5,17 +5,81 @@ use qwen3_tts_mlx::{
     speech_tokenizer::DecoderState,
     Synthesizer,
 };
+use std::time::{Duration, Instant};
+
+// A typical codec step takes 30 ms. Do not start a second one if the
+// first already used half the capture interval.
+const PAIR_LIMIT: Duration = Duration::from_millis(40);
+const PREFILL_SLICE: Duration = Duration::from_millis(48);
+
+struct SpeechSlot {
+    stage: &'static str,
+    permit: Option<Permit>,
+    start: Instant,
+    locked: Instant,
+}
+impl SpeechSlot {
+    fn new(stage: &'static str) -> Self {
+        let start = Instant::now();
+        let permit = Some(acquire(false));
+        Self {
+            stage,
+            permit,
+            start,
+            locked: Instant::now(),
+        }
+    }
+    fn release(&mut self) {
+        let hold = self.locked.elapsed();
+        self.permit.take();
+        if profiling() {
+            eprintln!(
+                "tts {} wait_ms={:.3} hold_ms={:.3}",
+                self.stage,
+                (self.locked - self.start).as_secs_f64() * 1000.,
+                hold.as_secs_f64() * 1000.
+            );
+        }
+    }
+    fn checkpoint(&mut self, h: &A) -> qwen3_tts_mlx::error::Result<()> {
+        if frame_waiting() {
+            h.eval()?;
+            if self.locked.elapsed() >= PREFILL_SLICE {
+                self.release();
+                self.start = Instant::now();
+                self.permit = Some(acquire(false));
+                self.locked = Instant::now();
+            }
+        }
+        Ok(())
+    }
+}
+impl Drop for SpeechSlot {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+fn timed<T>(stage: &'static str, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _slot = SpeechSlot::new(stage);
+    work()
+}
 pub struct Voice {
     model: Synthesizer,
     speaker: A,
     reference: Vec<u32>,
     codec: Option<A>,
-    codes: Vec<[u32; 16]>,
+    decoder_prefix: DecoderState,
+    chunks: (usize, usize),
 }
 impl Voice {
     pub fn load(dir: &Path, pcm: &[f32], transcript: &str) -> Result<Self> {
         ensure!(pcm.len() >= 12000, "provide at least 0.5 s reference");
+        let start = Instant::now();
         let mut model = Synthesizer::load(dir)?;
+        let loaded = Instant::now();
+        if profiling() {
+            memory_snapshot("tts loaded");
+        }
         let mel = compute_speaker_mel(pcm, &Default::default())?;
         let speaker = model
             .speaker_encoder
@@ -42,26 +106,54 @@ impl Voice {
                 .to_vec();
             (codes, Some(codec), reference)
         };
+        if profiling() {
+            memory_snapshot("conditioned");
+        }
         model.speech_encoder = None;
         model.speaker_encoder = None;
+        if profiling() {
+            memory_snapshot("encoders released");
+            eprintln!(
+                "tts load={:?} conditioning={:?}",
+                loaded - start,
+                loaded.elapsed()
+            );
+        }
+        // The causal reference prefix is the same for every clause. Each
+        // clone shares immutable MLX arrays until its histories advance.
+        let mut decoder_prefix = DecoderState::default();
+        if !codes.is_empty() {
+            model
+                .decoder
+                .decode_chunk(&codes[codes.len().saturating_sub(8)..], &mut decoder_prefix)?;
+        }
         Ok(Self {
             model,
             speaker,
             reference,
             codec,
-            codes,
+            decoder_prefix,
+            chunks: (2, 4),
         })
     }
     pub fn stream(
         &mut self,
         text: &str,
+        cancelled: impl FnMut() -> bool,
+        output: impl FnMut(Vec<f32>) -> Result<()>,
+    ) -> Result<()> {
+        self.stream_scheduled(text, cancelled, output, || false)
+    }
+    pub(crate) fn stream_scheduled(
+        &mut self,
+        text: &str,
         mut cancelled: impl FnMut() -> bool,
         mut output: impl FnMut(Vec<f32>) -> Result<()>,
+        low_audio: impl Fn() -> bool,
     ) -> Result<()> {
         if cancelled() {
             return Ok(());
         }
-        let guard = acquire(false);
         let m = &mut self.model;
         let ids = m
             .tokenizer
@@ -70,56 +162,124 @@ impl Voice {
         let prefix = build_codec_prefix_voice_design(&m.tts_config.talker_config, "english")?;
         let mut cfg = m.gen_config.clone();
         cfg.max_new_tokens = (ids.len() * 12 + 32).min(512) as _;
-        let mut state = GenerationState::clone_icl(
-            &mut m.talker,
-            ids.get_ids(),
-            &self.reference,
-            self.codec.as_ref(),
-            &self.speaker,
-            &prefix,
-            &cfg,
-            &m.tts_config,
-            42,
-        )?;
-        let mut decoder = DecoderState::default();
-        let mut frames = self.codes[self.codes.len().saturating_sub(8)..].to_vec();
-        let mut skip = frames.len() * m.samples_per_frame;
-        drop(guard);
-        let mut fresh = 0;
-        let mut chunk_size = 2;
-        while !cancelled() {
-            let chunk = {
-                let _guard = acquire(false);
-                state.next_chunk(&mut m.talker, 1)?
-            };
-            if let Some(chunk) = chunk {
-                fresh += chunk.len();
-                frames.extend(chunk)
+        let mut state = {
+            let mut slot = SpeechSlot::new("prefill");
+            if cancelled() {
+                return Ok(());
             }
-            if fresh >= chunk_size || state.is_finished() && fresh > 0 {
+            GenerationState::clone_icl_scheduled(
+                &mut m.talker,
+                ids.get_ids(),
+                &self.reference,
+                self.codec.as_ref(),
+                &self.speaker,
+                &prefix,
+                &cfg,
+                &m.tts_config,
+                42,
+                |h| slot.checkpoint(h),
+            )?
+        };
+        let mut decoder = self.decoder_prefix.clone();
+        let mut frames = Vec::with_capacity(self.chunks.1);
+        let mut chunk_size = self.chunks.0;
+        while !cancelled() {
+            // Four single codec passes plus a waveform pass normally cost five
+            // turns for four playback frames. Pair up to two when the queue
+            // is low, checking cancellation and elapsed time between them.
+            timed("codec", || {
+                let start = Instant::now();
+                let limit = if low_audio() { 2 } else { 1 };
+                for step in 0..limit.min(chunk_size - frames.len()) {
+                    if cancelled()
+                        || state.is_finished()
+                        || step > 0 && start.elapsed() >= PAIR_LIMIT
+                    {
+                        break;
+                    }
+                    if let Some(chunk) = state.next_chunk(&mut m.talker, 1)? {
+                        frames.extend(chunk);
+                    }
+                }
+                Ok(())
+            })?;
+            if frames.len() >= chunk_size || state.is_finished() && !frames.is_empty() {
                 if cancelled() {
                     break;
                 }
-                let pcm = {
-                    let _guard = acquire(false);
-                    m.decoder.decode_chunk(&frames, &mut decoder)?
-                };
+                let pcm = timed("waveform", || {
+                    Ok(m.decoder.decode_chunk(&frames, &mut decoder)?)
+                })?;
                 ensure!(
                     pcm.len() == frames.len() * m.samples_per_frame,
                     "unexpected decoder output length"
                 );
                 if !cancelled() {
-                    output(pcm[skip..].to_vec())?;
+                    let delivery = Instant::now();
+                    output(pcm)?;
+                    if profiling() {
+                        eprintln!("tts delivery={:?}", delivery.elapsed());
+                    }
                 }
-                fresh = 0;
-                chunk_size = 4;
+                chunk_size = self.chunks.1;
                 frames.clear();
-                skip = 0;
             }
             if state.is_finished() {
                 break;
             }
         }
+        if profiling() {
+            eprintln!("tts predictor total={:?}", state.predictor_time);
+        }
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "requires Qwen Base and Metal"]
+fn chunk_comparison() -> Result<()> {
+    let mut voice = Voice::load(
+        Path::new("models/qwen-base"),
+        &crate::audio::read(Path::new("validation/voice.wav"), 24000)?,
+        include_str!("../validation/voice.txt"),
+    )?;
+    let mut baseline = Vec::new();
+    for chunks in [
+        (2, 4),
+        (1, 2),
+        (1, 4),
+        (2, 2),
+        (2, 4),
+        (1, 4),
+        (1, 2),
+        (2, 2),
+    ] {
+        voice.chunks = chunks;
+        let start = Instant::now();
+        let mut first = None;
+        let mut audio = vec![];
+        voice.stream(
+            "Hello there.",
+            || false,
+            |samples| {
+                first.get_or_insert(start.elapsed());
+                audio.extend(samples);
+                Ok(())
+            },
+        )?;
+        let rtf = start.elapsed().as_secs_f64() * 24000. / audio.len() as f64;
+        eprintln!("{chunks:?} first={:?} rtf={rtf:.3}", first.unwrap());
+        if baseline.is_empty() {
+            baseline = audio;
+        } else {
+            assert_eq!(audio.len(), baseline.len());
+            let peak = audio
+                .iter()
+                .zip(&baseline)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(peak < 1e-4, "peak error {peak}");
+        }
+    }
+    Ok(())
 }

@@ -1,0 +1,3 @@
+native: mean=18.044ms p50=17.747ms p95=19.390ms rate=55.42/s
+alternative: mean=19.041ms p50=19.082ms p95=20.231ms rate=52.52/s
+different 0 / 393216

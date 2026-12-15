@@ -1,0 +1,4 @@
+# Keep rustc, native dependencies and the MLX CMake build on macOS Tahoe.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "26.0"
+MLX_MACOSX_DEPLOYMENT_TARGET = "26.0"

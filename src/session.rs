@@ -10,7 +10,7 @@ use std::{
     collections::VecDeque,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
         Arc,
     },
@@ -135,6 +135,7 @@ struct Worker {
     tx: Option<SyncSender<(u64, String)>>,
     rx: Receiver<(u64, Response)>,
     epoch: Arc<AtomicU64>,
+    low_audio: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 impl Worker {
@@ -144,6 +145,8 @@ impl Worker {
         let (ready, start) = mpsc::channel();
         let epoch = Arc::new(AtomicU64::new(0));
         let current = epoch.clone();
+        let low_audio = Arc::new(AtomicBool::new(true));
+        let urgent = low_audio.clone();
         let handle = thread::spawn(move || {
             let mut voice = match reference.load() {
                 Ok(v) => v,
@@ -154,12 +157,12 @@ impl Worker {
             };
             {
                 // Compile first-use kernels before accepting microphone input.
-                let warmed = std::cell::Cell::new(false);
+                let chunks = std::cell::Cell::new(0);
                 if let Err(e) = voice.stream(
-                    "Hello.",
-                    || warmed.get(),
+                    "Hello, how can I help?",
+                    || chunks.get() >= 2,
                     |_| {
-                        warmed.set(true);
+                        chunks.set(chunks.get() + 1);
                         Ok(())
                     },
                 ) {
@@ -167,6 +170,10 @@ impl Worker {
                     return;
                 }
                 let _ = ready.send(Ok(()));
+                // Acknowledgements may lag when frames are slow. Bound the
+                // estimated reserve by the 24 kHz playback clock as well.
+                let mut reply = None;
+                let reserve = std::cell::Cell::new(std::time::Instant::now());
                 while let Ok((id, text)) = jobs.recv() {
                     let cancelled = || current.load(Ordering::Acquire) != id;
                     if cancelled() {
@@ -185,7 +192,27 @@ impl Worker {
                         }
                         Ok(())
                     };
-                    let r = voice.stream(&text, cancelled, |pcm| send(Response::Audio(pcm)));
+                    if reply != Some(id) {
+                        reply = Some(id);
+                        reserve.set(std::time::Instant::now());
+                    }
+                    let r = voice.stream_scheduled(
+                        &text,
+                        cancelled,
+                        |pcm| {
+                            let duration = Duration::from_secs_f64(pcm.len() as f64 / 24000.);
+                            send(Response::Audio(pcm))?;
+                            reserve.set(reserve.get().max(std::time::Instant::now()) + duration);
+                            Ok(())
+                        },
+                        || {
+                            urgent.load(Ordering::Relaxed)
+                                || reserve
+                                    .get()
+                                    .saturating_duration_since(std::time::Instant::now())
+                                    <= Duration::from_millis(320)
+                        },
+                    );
                     let _ = send(match r {
                         Ok(()) => Response::Done,
                         Err(e) => Response::Error(e.to_string()),
@@ -198,6 +225,7 @@ impl Worker {
             tx: Some(tx),
             rx,
             epoch,
+            low_audio,
             handle: Some(handle),
         })
     }
@@ -255,7 +283,28 @@ impl Gate {
         fires
     }
 }
+// Track sudden slowdowns immediately, then decay over subsequent real frames.
+fn estimate(previous: Duration, measured: Duration) -> Duration {
+    measured.max((previous * 7 + measured) / 8)
+}
+fn spare(elapsed: Duration, cost: Duration) -> bool {
+    !cost.is_zero() && elapsed + cost + cost / 5 < Duration::from_millis(80)
+}
+
+#[derive(Default)]
+pub struct Timings {
+    pub wait: Duration,
+    pub hold: Duration,
+    pub listener: Duration,
+    pub fusion: Duration,
+    pub thinker: Duration,
+    pub yield_head: Duration,
+    pub tokens: usize,
+    pub yielded: Option<std::time::Instant>,
+}
 pub struct Session {
+    pub timing: Timings,
+    decode_cost: Duration,
     lm: Thinker,
     cache: Cache,
     heads: Heads,
@@ -302,15 +351,18 @@ impl Session {
         reference: Option<Reference>,
         tools: bool,
     ) -> Result<Self> {
+        let listener = Listener::load(dir)?;
         let c = config(dir.join("amphionlive.json"))?;
         let pad = n(&c, "pad_id") as u32;
-        let worker = reference.map(Worker::new).transpose()?;
+
         let mut s = Self {
+            timing: Timings::default(),
+            decode_cost: Duration::ZERO,
             lm: Thinker::load(dir)?,
             cache: Cache::default(),
             heads: Heads::load(dir)?,
-            listener: Listener::load(dir)?,
-            worker,
+            listener,
+            worker: None,
             preset: c["decode_preset"].clone(),
             pad,
             start: n(&c, "im_start_id") as _,
@@ -354,19 +406,60 @@ impl Session {
             system.to_owned()
         };
         s.prefill(&message("system", &system))?;
-
+        s.worker = reference.map(Worker::new).transpose()?;
+        s.warmup()?;
         Ok(s)
     }
-    fn words(&mut self, ids: &[u32]) -> Result<A> {
+
+    fn warmup(&self) -> Result<()> {
+        // MLX clones share the weights. Only these local histories and KV
+        // positions advance. No synthetic audio enters the live session.
+        let start = std::time::Instant::now();
+        let mut heads = self.heads.clone();
+        let mut cache = self.cache.clone();
+        let enc = self
+            .listener
+            .clone()
+            .step(&[0.; crate::listener::FRAME])?
+            .context("Listener did not prime")?;
+        let text = self.lm.embed(&[self.pad])?.as_dtype(D::Float32)?;
+        let u = heads.project(&enc)?;
+        let emb = heads.fuse(&text, &u, true)?;
+        let (h, logits) = self.lm.forward(&emb, &mut cache)?;
+        heads.yield_logit(&h, &enc)?;
+        best(&logits)?;
+        // First assistant header uses a short multi-token prefill.
+        let header = self.lm.embed(&self.lm.ids(HEADER)?)?.as_dtype(D::Float32)?;
+        let input = heads.fuse(
+            &header,
+            &ops::zeros_dtype(header.shape(), D::Float32)?,
+            false,
+        )?;
+        let (_, logits) = self.lm.forward(&input, &mut cache)?;
+        best(&logits)?;
+        if profiling() {
+            eprintln!("session warmup {:?}", start.elapsed());
+        }
+        Ok(())
+    }
+    fn text_embedding(&mut self, ids: &[u32]) -> Result<A> {
         let t = self.lm.embed(ids)?.as_dtype(D::Float32)?;
-        let emb = self
-            .heads
-            .fuse(&t, &ops::zeros_dtype(t.shape(), D::Float32)?, false)?;
+        self.heads
+            .fuse(&t, &ops::zeros_dtype(t.shape(), D::Float32)?, false)
+    }
+    fn words(&mut self, ids: &[u32]) -> Result<A> {
+        let emb = self.text_embedding(ids)?;
         Ok(self.lm.forward(&emb, &mut self.cache)?.1)
     }
     fn prefill(&mut self, s: &str) -> Result<()> {
         for ids in self.lm.ids(s)?.chunks(48) {
-            self.words(ids)?;
+            // Warm the output projection once before accepting audio.
+            if self.cache.pos == 0 {
+                self.words(ids)?;
+            } else {
+                let emb = self.text_embedding(ids)?;
+                self.lm.advance(&emb, &mut self.cache)?;
+            }
         }
         Ok(())
     }
@@ -469,6 +562,11 @@ impl Session {
                     Response::Error(e) => anyhow::bail!("synthesis failed: {e}"),
                 }
             }
+            // Use the playback acknowledgements, including any samples just delivered.
+            w.low_audio.store(
+                self.generated.saturating_sub(self.played) <= 3840,
+                Ordering::Relaxed,
+            );
         }
         if self.active
             && !self.open
@@ -511,12 +609,36 @@ impl Session {
         Ok(())
     }
     pub fn process(&mut self, pcm: &[f32]) -> Result<Vec<Event>> {
-        let frame_start = std::time::Instant::now();
+        self.process_at(pcm, std::time::Instant::now())
+    }
+    /// Include queue age in the optional token budget.
+    pub fn process_at(
+        &mut self,
+        pcm: &[f32],
+        frame_start: std::time::Instant,
+    ) -> Result<Vec<Event>> {
+        self.timing = Timings::default();
         self.pump()?;
+        let waiting = std::time::Instant::now();
         let _guard = acquire(true);
-        let Some(enc) = self.listener.step(pcm)? else {
-            return self.poll();
+        let locked = std::time::Instant::now();
+        self.timing.wait = locked - waiting;
+        let enc = self.listener.step(pcm)?;
+        self.timing.listener = locked.elapsed();
+        let result = match enc {
+            Some(enc) => self.process_locked(pcm, frame_start, enc),
+            None => self.poll(),
         };
+        self.timing.hold = locked.elapsed();
+        result
+    }
+    fn process_locked(
+        &mut self,
+        pcm: &[f32],
+        frame_start: std::time::Instant,
+        enc: A,
+    ) -> Result<Vec<Event>> {
+        use std::time::Instant;
         let voice = self.lag >= 0.01;
         let loud = self.lag >= 0.02;
         self.rms = (pcm.iter().map(|x| x * x).sum::<f32>() / 1280.).sqrt();
@@ -535,6 +657,7 @@ impl Session {
         while let Some(s) = self.inserts.pop_front() {
             self.prefill(&s)?
         }
+        let fusion = Instant::now();
         let consumed = std::mem::take(&mut self.consume);
         let closed = !consumed && (self.prev == self.pad || (!self.open && self.prev != self.end));
         let text = if consumed {
@@ -557,20 +680,30 @@ impl Session {
                 self.recent.pop_front();
             }
         }
+        if profiling() {
+            emb.eval()?;
+        }
+        self.timing.fusion = fusion.elapsed();
+        let decode = Instant::now();
         let (h, logits) = self.lm.forward(&emb, &mut self.cache)?;
+        self.timing.thinker = decode.elapsed();
+        self.decode_cost = estimate(self.decode_cost, self.timing.thinker);
         if consumed && !self.replay.is_empty() {
             let r = ops::concatenate_axis(&self.replay, 1)?;
             self.replay.clear();
             let f = self.heads.fuse(&r, &r, true)?;
-            self.lm.forward(&f, &mut self.cache)?;
+            self.lm.advance(&f, &mut self.cache)?;
         }
+        let yield_start = Instant::now();
         self.last_yield = 1. / (1. + (-self.heads.yield_logit(&h, &enc)?).exp());
+        self.timing.yield_head = yield_start.elapsed();
         if self.gate.update(
             self.last_yield,
             loud,
             self.active && !self.text.is_empty(),
             &self.preset,
         ) {
+            self.timing.yielded = Some(Instant::now());
             self.cancel();
             return self.poll();
         }
@@ -635,7 +768,8 @@ impl Session {
                 }
                 self.tool = None;
                 if tok == self.tool_close {
-                    self.words(&[tok])?;
+                    let emb = self.text_embedding(&[tok])?;
+                    self.lm.advance(&emb, &mut self.cache)?;
                 }
                 tok = self.end;
             }
@@ -685,6 +819,7 @@ impl Session {
                 if !self.open || tok >= self.pad {
                     break;
                 }
+                self.timing.tokens += 1;
                 self.text.push(tok);
                 self.emit(false)?;
                 if step == 1
@@ -693,11 +828,13 @@ impl Session {
                     || self.text.len() >= 16
                     || voice
                     || self.rms >= 0.01
-                    || frame_start.elapsed() >= Duration::from_millis(46)
+                    || !spare(frame_start.elapsed(), self.decode_cost)
                 {
                     break;
                 }
+                let extra = Instant::now();
                 tok = best(&self.words(&[tok])?)?;
+                self.decode_cost = estimate(self.decode_cost, extra.elapsed());
             }
         }
         if self.text.len() >= 512 && self.open {
@@ -718,6 +855,15 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn extra_token_budget() {
+        let ms = Duration::from_millis;
+        assert!(!spare(ms(10), Duration::ZERO));
+        assert!(spare(ms(50), ms(20)));
+        assert!(!spare(ms(44), ms(30)));
+        assert!(!spare(ms(5), estimate(ms(10), ms(80))));
+        assert!(estimate(ms(80), ms(20)) > ms(20));
+    }
     #[test]
     fn stable_speech() {
         assert_eq!(speech_boundary("The capital is Paris."), 21);

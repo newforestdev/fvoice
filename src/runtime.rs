@@ -16,6 +16,7 @@ pub fn n(c: &Value, k: &str) -> i32 {
 pub fn cat(x: &A, y: &A, d: i32) -> Result<A> {
     Ok(ops::concatenate_axis(&[x, y], d)?)
 }
+#[derive(Clone)]
 pub struct Weights {
     pub w: HashMap<String, A>,
     pub group: i32,
@@ -51,6 +52,19 @@ impl Weights {
             y
         })
     }
+    /// Dense projection with compact weights and FP32 output for the residual path.
+    pub(crate) fn mixed_linear(&self, p: &str, x: &A) -> Result<A> {
+        let w = self.at(&format!("{p}.weight"));
+        let y = if w.dtype() == D::Float16 {
+            crate::projection::project(x, w)?
+        } else {
+            x.matmul(w.transpose()?)?
+        };
+        Ok(match self.w.get(&format!("{p}.bias")) {
+            Some(b) => y.add(b)?,
+            None => y,
+        })
+    }
     pub fn norm(&self, p: &str, x: &A) -> Result<A> {
         Ok(fast::layer_norm(
             x,
@@ -66,20 +80,62 @@ impl Weights {
 
 // The linked MLX Metal runtime shares command encoders between host threads.
 // Yield the device to capture between codec steps, including during backpressure.
-static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static FRAME_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub(crate) fn acquire(frame: bool) -> std::sync::MutexGuard<'static, ()> {
-    use std::sync::atomic::Ordering::SeqCst;
+use std::sync::{Condvar, Mutex};
+struct Scheduler {
+    busy: bool,
+    frames: usize,
+    speech: usize,
+    last_frame: bool,
+}
+static GPU: Mutex<Scheduler> = Mutex::new(Scheduler {
+    busy: false,
+    frames: 0,
+    speech: 0,
+    last_frame: false,
+});
+static READY: Condvar = Condvar::new();
+pub(crate) struct Permit(());
+impl Drop for Permit {
+    fn drop(&mut self) {
+        GPU.lock().unwrap().busy = false;
+        READY.notify_all();
+    }
+}
+pub(crate) fn frame_waiting() -> bool {
+    GPU.lock().unwrap().frames != 0
+}
+pub(crate) fn acquire(frame: bool) -> Permit {
+    let mut gpu = GPU.lock().unwrap();
     if frame {
-        FRAME_WAITING.store(true, SeqCst)
+        gpu.frames += 1;
     } else {
-        while FRAME_WAITING.load(SeqCst) {
-            std::thread::yield_now()
-        }
+        gpu.speech += 1;
     }
-    let guard = GPU.lock().unwrap_or_else(|p| p.into_inner());
+    // A queued frame always follows a speech slot. Under sustained overload
+    // reserve one slot for a waiting worker before the next frame can barge in.
+    while gpu.busy || (gpu.frames > 0 && gpu.speech > 0 && frame == gpu.last_frame) {
+        gpu = READY.wait(gpu).unwrap();
+    }
     if frame {
-        FRAME_WAITING.store(false, SeqCst)
+        gpu.frames -= 1;
+    } else {
+        gpu.speech -= 1;
     }
-    guard
+    gpu.last_frame = frame;
+    gpu.busy = true;
+    Permit(())
+}
+
+pub fn profiling() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("FVOICE_PROFILE").is_some())
+}
+pub fn memory_snapshot(stage: &str) {
+    let (mut active, mut cached, mut peak) = (0, 0, 0);
+    unsafe {
+        mlx_sys::mlx_get_active_memory(&mut active);
+        mlx_sys::mlx_get_cache_memory(&mut cached);
+        mlx_sys::mlx_get_peak_memory(&mut peak);
+    }
+    eprintln!("{stage} MLX bytes active={active} cached={cached} peak={peak}");
 }

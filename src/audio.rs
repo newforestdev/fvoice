@@ -4,6 +4,7 @@ use sonora::{config::EchoCanceller, AudioProcessing, Config, StreamConfig};
 use std::{
     collections::VecDeque,
     sync::{
+        atomic::{AtomicUsize, Ordering::Relaxed},
         mpsc::{self, Receiver},
         Arc, Mutex,
     },
@@ -108,8 +109,17 @@ impl Playback {
     }
 }
 pub type Output = Arc<Mutex<Playback>>;
+#[derive(Default)]
+pub struct CaptureStats {
+    pub dropped: AtomicUsize,
+    pub high: AtomicUsize,
+    queued: AtomicUsize,
+    pub render_ns: AtomicUsize,
+    pub capture_ns: AtomicUsize,
+}
 pub struct Live {
-    pub frames: Receiver<[f32; 1280]>,
+    pub stats: Arc<CaptureStats>,
+    frames: Receiver<(std::time::Instant, [f32; 1280])>,
     pub output: Output,
     _input: cpal::Stream,
     _speaker: cpal::Stream,
@@ -120,7 +130,16 @@ fn device(input: bool, name: Option<&str>) -> Result<cpal::Device> {
         let devices = if input {
             h.input_devices()?.collect::<Vec<_>>()
         } else {
-            h.output_devices()?.collect()
+            // CPAL 0.15 probes an input AudioUnit even for output-only
+            // devices. Keep those candidates but reject input-only names.
+            h.devices()?
+                .filter(|d| {
+                    !matches!(
+                        d.default_output_config(),
+                        Err(cpal::DefaultStreamConfigError::StreamTypeNotSupported)
+                    )
+                })
+                .collect()
         };
         return devices
             .into_iter()
@@ -135,6 +154,14 @@ fn device(input: bool, name: Option<&str>) -> Result<cpal::Device> {
     .context("no default device")
 }
 impl Live {
+    pub fn receive(
+        &self,
+        timeout: std::time::Duration,
+    ) -> std::result::Result<(std::time::Instant, [f32; 1280]), mpsc::RecvTimeoutError> {
+        let frame = self.frames.recv_timeout(timeout)?;
+        self.stats.queued.fetch_sub(1, Relaxed);
+        Ok(frame)
+    }
     pub fn open(
         mic: Option<&str>,
         speaker: Option<&str>,
@@ -146,7 +173,23 @@ impl Live {
         let s = device(false, speaker)?;
         eprintln!("Input {} / output {}", m.name()?, s.name()?);
         let mc = m.default_input_config()?;
-        let sc = s.default_output_config()?;
+        let sc = match s.default_output_config() {
+            Ok(config) => config,
+            // The output stream itself uses a render AudioUnit and can
+            // negotiate stereo float PCM even when the input probe failed.
+            Err(cpal::DefaultStreamConfigError::BackendSpecific { err })
+                if err.description == "Invalid property value" =>
+            {
+                eprintln!("CoreAudio output format probe failed. Trying 48 kHz stereo.");
+                cpal::SupportedStreamConfig::new(
+                    2,
+                    cpal::SampleRate(48000),
+                    cpal::SupportedBufferSize::Unknown,
+                    cpal::SampleFormat::F32,
+                )
+            }
+            Err(err) => return Err(err.into()),
+        };
         ensure!(
             mc.sample_format() == cpal::SampleFormat::F32
                 && sc.sample_format() == cpal::SampleFormat::F32,
@@ -166,12 +209,15 @@ impl Live {
         let step = 24000. / sc.sample_rate().0 as f64;
         let mut block = [0f32; 160];
         let mut j = 0;
+        let stats = Arc::new(CaptureStats::default());
+        let render_stats = stats.clone();
         let play = output.clone();
         let channels = sc.channels() as usize;
         let err = |e| eprintln!("CoreAudio {e}");
         let speaker = s.build_output_stream(
             &sc.config(),
             move |data: &mut [f32], _| {
+                let start = std::time::Instant::now();
                 let mut q = play.lock().unwrap();
                 for f in data.chunks_mut(channels) {
                     let x = q.render(step);
@@ -187,6 +233,9 @@ impl Live {
                         })
                     }
                 }
+                render_stats
+                    .render_ns
+                    .fetch_add(start.elapsed().as_nanos() as usize, Relaxed);
             },
             err,
             None,
@@ -194,6 +243,7 @@ impl Live {
         let mut res = Resampler::new(mc.sample_rate().0, 16000);
         let chans = mc.channels() as usize;
         let (tx, frames) = mpsc::sync_channel(8);
+        let capture = stats.clone();
         let mut frame = [0f32; 1280];
         let mut pos = 0;
         // Before playback there is no speaker echo to subtract. Keep AEC
@@ -203,6 +253,7 @@ impl Live {
         let input = m.build_input_stream(
             &mc.config(),
             move |data: &[f32], _| {
+                let start = std::time::Instant::now();
                 for f in data.chunks_exact(chans) {
                     res.push(f.iter().sum::<f32>() / chans as f32, |x| {
                         frame[pos] = x;
@@ -224,11 +275,21 @@ impl Live {
                             echo_tail = echo_tail.saturating_sub(1);
                         }
                         if pos == 1280 {
-                            let _ = tx.try_send(frame);
+                            // Never block CoreAudio or grow an unbounded backlog.
+                            let depth = capture.queued.fetch_add(1, Relaxed) + 1;
+                            if tx.try_send((std::time::Instant::now(), frame)).is_err() {
+                                capture.queued.fetch_sub(1, Relaxed);
+                                capture.dropped.fetch_add(1, Relaxed);
+                            } else {
+                                capture.high.fetch_max(depth.min(8), Relaxed);
+                            }
                             pos = 0;
                         }
                     });
                 }
+                capture
+                    .capture_ns
+                    .fetch_add(start.elapsed().as_nanos() as usize, Relaxed);
             },
             err,
             None,
@@ -237,6 +298,7 @@ impl Live {
         input.play()?;
         Ok(Self {
             frames,
+            stats,
             output,
             _input: input,
             _speaker: speaker,
