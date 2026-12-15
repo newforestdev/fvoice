@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 pub const HEADER: &str = "<|im_start|>assistant\n<think></think>";
-pub const DEFAULT_SYSTEM: &str = "You are a helpful voice assistant. Answer directly. Start with a short, complete sentence. Add detail only when useful.";
+pub const DEFAULT_SYSTEM: &str = "You are a helpful voice assistant. You talk with the user by voice and answer their questions directly.";
 pub fn message(role: &str, text: &str) -> String {
     format!("<|im_start|>{role}\n{text}<|im_end|>")
 }
