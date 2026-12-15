@@ -44,6 +44,21 @@ struct ConvHistory {
     next: usize,
 }
 
+impl DecoderState {
+    pub fn waveform_seed(&self) -> Result<Vec<f32>> {
+        let mut seed = Vec::new();
+        if self.conv.tails.is_empty() { return Ok(seed); }
+        let first = self.conv.tails.len().checked_sub(18)
+            .ok_or_else(|| Error::Model("missing waveform history".into()))?;
+        for a in &self.conv.tails[first..] {
+            let t = a.transpose_axes(&[0,2,1])?.contiguous()?;
+            t.eval()?;
+            seed.extend_from_slice(t.as_slice::<f32>());
+        }
+        Ok(seed)
+    }
+}
+
 impl ConvHistory {
     fn prepend(&mut self, x: &Array, keep: i32) -> Result<Array> {
         if keep == 0 {
@@ -370,11 +385,37 @@ impl SpeechTokenizerDecoder {
         codes: &[[u32; 16]],
         state: &mut DecoderState,
     ) -> Result<Vec<f32>> {
+        if codes.is_empty() { return Ok(vec![]); }
+        let mut h = self.waveform_input(codes, state)?;
+        let history = &mut state.conv;
+        // Step 5: Audio decoder
+        h = self.initial_conv.forward(&h, history)?;
+        Self::debug_tensor("initial_conv", &h);
+        for (i, block) in self.decoder_blocks.iter_mut().enumerate() {
+            h = block.forward(&h, history)?;
+            Self::debug_tensor(&format!("decoder_block_{i}"), &h);
+            mlx_rs::transforms::async_eval([&h])?;
+        }
+        h = self.final_snake.forward(&h)?;
+        Self::debug_tensor("final_snake", &h);
+        h = self.final_conv.forward(&h, history)?;
+        Self::debug_tensor("final_conv_before_tanh", &h);
+
+        // Clamp to [-1, 1] via tanh
+        h = mlx_rs::ops::tanh(&h)?;
+
+        let h = h.reshape(&[-1])?;
+        eval(std::iter::once(&h))?;
+        debug_assert_eq!(history.next, history.tails.len());
+        Ok(h.as_slice::<f32>().to_vec())
+    }
+
+    pub fn waveform_input(&mut self, codes: &[[u32; 16]], state: &mut DecoderState) -> Result<Array> {
         let history = &mut state.conv;
         history.next = 0;
         let num_frames = codes.len();
         if num_frames == 0 {
-            return Ok(vec![]);
+            return Err(Error::Model("empty chunk".into()));
         }
 
         // Step 1: Dequantize
@@ -412,27 +453,8 @@ impl SpeechTokenizerDecoder {
             Self::debug_tensor(&format!("upsample_{i}"), &h);
         }
 
-        // Step 5: Audio decoder
-        h = self.initial_conv.forward(&h, history)?;
-        Self::debug_tensor("initial_conv", &h);
-        for (i, block) in self.decoder_blocks.iter_mut().enumerate() {
-            h = block.forward(&h, history)?;
-            Self::debug_tensor(&format!("decoder_block_{i}"), &h);
-            mlx_rs::transforms::async_eval([&h])?;
-        }
-        h = self.final_snake.forward(&h)?;
-        Self::debug_tensor("final_snake", &h);
-        h = self.final_conv.forward(&h, history)?;
-        Self::debug_tensor("final_conv_before_tanh", &h);
-
-        // Clamp to [-1, 1] via tanh
-        h = mlx_rs::ops::tanh(&h)?;
-
-        let h = h.reshape(&[-1])?;
-        eval(std::iter::once(&h))?;
         state.offset += num_frames as i32;
-        debug_assert_eq!(history.next, history.tails.len());
-        Ok(h.as_slice::<f32>().to_vec())
+        Ok(h)
     }
 
     fn dequantize(&mut self, codes: &[[u32; 16]]) -> Result<Array> {

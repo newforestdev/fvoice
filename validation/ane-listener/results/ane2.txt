@@ -1,0 +1,12 @@
+Using voice transcript validation/voice.txt
+session ready in 16.581s
+frame 31 The capital of France is Paris.
+first PCM frame 43, elapsed 3.533 s, 2019 ms since last active frame
+
+mean 74.92 ms, max 285.89 ms
+127 frames, ms p50 70.86 p95 109.58 p99 214.03, missed 35 (>80 ms), 13.35 frames/s compute
+backlog peak 825.4 ms, final 0.0 ms, net 0.0 ms/s of input, longest late run 85 frames, 3 recoveries
+empty playback frames during reply 2
+estimated real-time playback gaps 6 (512.5 ms total)
+peak queued 7680 samples, 0 output starvation transitions
+peak MLX allocation 4.149 GiB

@@ -157,12 +157,12 @@ impl Worker {
             };
             {
                 // Compile first-use kernels before accepting microphone input.
-                let chunks = std::cell::Cell::new(0);
+                let chunks = AtomicU64::new(0);
                 if let Err(e) = voice.stream(
                     "Hello, how can I help?",
-                    || chunks.get() >= 2,
+                    || chunks.load(Ordering::Acquire) >= 2,
                     |_| {
-                        chunks.set(chunks.get() + 1);
+                        chunks.fetch_add(1, Ordering::Release);
                         Ok(())
                     },
                 ) {
@@ -173,7 +173,7 @@ impl Worker {
                 // Acknowledgements may lag when frames are slow. Bound the
                 // estimated reserve by the 24 kHz playback clock as well.
                 let mut reply = None;
-                let reserve = std::cell::Cell::new(std::time::Instant::now());
+                let reserve = std::sync::Mutex::new(std::time::Instant::now());
                 while let Ok((id, text)) = jobs.recv() {
                     let cancelled = || current.load(Ordering::Acquire) != id;
                     if cancelled() {
@@ -194,7 +194,7 @@ impl Worker {
                     };
                     if reply != Some(id) {
                         reply = Some(id);
-                        reserve.set(std::time::Instant::now());
+                        *reserve.lock().unwrap() = std::time::Instant::now();
                     }
                     let r = voice.stream_scheduled(
                         &text,
@@ -202,13 +202,15 @@ impl Worker {
                         |pcm| {
                             let duration = Duration::from_secs_f64(pcm.len() as f64 / 24000.);
                             send(Response::Audio(pcm))?;
-                            reserve.set(reserve.get().max(std::time::Instant::now()) + duration);
+                            let mut until = reserve.lock().unwrap();
+                            *until = (*until).max(std::time::Instant::now()) + duration;
                             Ok(())
                         },
                         || {
                             urgent.load(Ordering::Relaxed)
                                 || reserve
-                                    .get()
+                                    .lock()
+                                    .unwrap()
                                     .saturating_duration_since(std::time::Instant::now())
                                     <= Duration::from_millis(320)
                         },
@@ -308,7 +310,7 @@ pub struct Session {
     lm: Thinker,
     cache: Cache,
     heads: Heads,
-    listener: Listener,
+    listener: Option<Listener>,
     worker: Option<Worker>,
     preset: Value,
     pad: u32,
@@ -351,7 +353,24 @@ impl Session {
         reference: Option<Reference>,
         tools: bool,
     ) -> Result<Self> {
+        Ok(Self::open_pipeline(dir, system, reference, tools, None)?.0)
+    }
+    pub fn open_pipeline(
+        dir: &Path,
+        system: &str,
+        reference: Option<Reference>,
+        tools: bool,
+        models: Option<&Path>,
+    ) -> Result<(Self, Option<crate::listener::ane::Encoder>)> {
+        // Load Core ML before the GPU models so compilation cannot evict warmed pages.
         let listener = Listener::load(dir)?;
+        let (listener, mut encoder) = match models {
+            Some(path) => (
+                None,
+                Some(crate::listener::ane::Encoder::new(listener, path)?),
+            ),
+            None => (Some(listener), None),
+        };
         let c = config(dir.join("amphionlive.json"))?;
         let pad = n(&c, "pad_id") as u32;
 
@@ -407,21 +426,26 @@ impl Session {
         };
         s.prefill(&message("system", &system))?;
         s.worker = reference.map(Worker::new).transpose()?;
-        s.warmup()?;
-        Ok(s)
+        s.warmup(encoder.as_mut())?;
+        Ok((s, encoder))
     }
 
-    fn warmup(&self) -> Result<()> {
+    fn warmup(&self, encoder: Option<&mut crate::listener::ane::Encoder>) -> Result<()> {
         // MLX clones share the weights. Only these local histories and KV
         // positions advance. No synthetic audio enters the live session.
         let start = std::time::Instant::now();
         let mut heads = self.heads.clone();
         let mut cache = self.cache.clone();
-        let enc = self
-            .listener
-            .clone()
-            .step(&[0.; crate::listener::FRAME])?
-            .context("Listener did not prime")?;
+        let enc = if let Some(encoder) = encoder {
+            encoder.warmup()?
+        } else {
+            self.listener
+                .as_ref()
+                .context("missing Listener")?
+                .clone()
+                .step(&[0.; crate::listener::FRAME])?
+                .context("Listener did not prime")?
+        };
         let text = self.lm.embed(&[self.pad])?.as_dtype(D::Float32)?;
         let u = heads.project(&enc)?;
         let emb = heads.fuse(&text, &u, true)?;
@@ -608,6 +632,18 @@ impl Session {
         }
         Ok(())
     }
+    pub fn process_encoded(
+        &mut self,
+        pcm: &[f32],
+        frame_start: std::time::Instant,
+        row: &[f32],
+        elapsed: Duration,
+    ) -> Result<Vec<Event>> {
+        ensure!(
+            self.listener.is_none() && row.len() == 1024 && pcm.len() == crate::listener::FRAME
+        );
+        self.process_inner(pcm, frame_start, Some((row, elapsed)))
+    }
     pub fn process(&mut self, pcm: &[f32]) -> Result<Vec<Event>> {
         self.process_at(pcm, std::time::Instant::now())
     }
@@ -617,14 +653,32 @@ impl Session {
         pcm: &[f32],
         frame_start: std::time::Instant,
     ) -> Result<Vec<Event>> {
+        self.process_inner(pcm, frame_start, None)
+    }
+    fn process_inner(
+        &mut self,
+        pcm: &[f32],
+        frame_start: std::time::Instant,
+        encoded: Option<(&[f32], Duration)>,
+    ) -> Result<Vec<Event>> {
         self.timing = Timings::default();
         self.pump()?;
         let waiting = std::time::Instant::now();
         let _guard = acquire(true);
         let locked = std::time::Instant::now();
         self.timing.wait = locked - waiting;
-        let enc = self.listener.step(pcm)?;
-        self.timing.listener = locked.elapsed();
+        let enc = if let Some((row, elapsed)) = encoded {
+            self.timing.listener = elapsed;
+            Some(A::from_slice(row, &[1, 1, 1024]))
+        } else {
+            let enc = self
+                .listener
+                .as_mut()
+                .context("Listener is detached")?
+                .step(pcm)?;
+            self.timing.listener = locked.elapsed();
+            enc
+        };
         let result = match enc {
             Some(enc) => self.process_locked(pcm, frame_start, enc),
             None => self.poll(),

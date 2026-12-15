@@ -170,7 +170,7 @@ impl Listener {
         self.buffers.insert(key, tail);
         Ok(a)
     }
-    fn encode(&mut self, mel: A) -> Result<A> {
+    fn subsample(&mut self, mel: A) -> Result<A> {
         let mut x = mel.reshape(&[1, -1, 128, 1])?;
         for idx in 0..3 {
             let p = if idx == 0 {
@@ -198,9 +198,10 @@ impl Listener {
             "subsampling.linear",
             &x.transpose_axes(&[0, 1, 3, 2])?.reshape(&[1, 2, -1])?,
         )?;
-        let h = n(&self.c, "num_attention_heads");
-        let d = n(&self.c, "hidden_size");
-        let r = d / h;
+        Ok(x)
+    }
+    fn encode(&mut self, mel: A) -> Result<A> {
+        let mut x = self.subsample(mel)?;
         let hist = n(&self.c, "sliding_window") - 1;
         let l = hist + 2;
         let mask = A::from_slice(
@@ -210,70 +211,83 @@ impl Listener {
             &[l],
         );
         for i in 0..n(&self.c, "num_hidden_layers") {
-            let p = format!("layers.{i}");
-            x = self.ff(&p, 1, &x)?;
-            let a = self.w.norm(&format!("{p}.norm_self_att"), &x)?;
-            let att = format!("{p}.self_attn");
-            let proj = |s: &str| -> Result<A> {
-                Ok(self
-                    .w
-                    .linear(&format!("{att}.{s}_proj"), &a)?
-                    .reshape(&[1, 2, h, r])?
-                    .transpose_axes(&[0, 2, 1, 3])?)
-            };
-            let (q, k, v) = if self.packed {
-                let qkv = self
-                    .w
-                    .mixed_linear(&format!("{att}.qkv"), &a)?
-                    .reshape(&[1, 2, 3, h, r])?
-                    .transpose_axes(&[2, 0, 3, 1, 4])?;
-                (qkv.index(0), qkv.index(1), qkv.index(2))
-            } else {
-                (proj("q")?, proj("k")?, proj("v")?)
-            };
-            let k = self.append(format!("k{i}"), &k, 2, hist)?;
-            let v = self.append(format!("v{i}"), &v, 2, hist)?;
-            let bias = |s: &str| self.w.at(&format!("{att}.bias_{s}")).reshape(&[1, h, 1, r]);
-            let rel = &self.relative_keys[i as usize];
-            let bd = q.add(bias("v")?)?.matmul(rel)?;
-            // Relative shift for a two-frame query: row zero starts one column later.
-            let bd = cat(
-                &bd.index((.., .., 0..1, 1..l + 1)),
-                &bd.index((.., .., 1..2, ..l)),
-                2,
-            )?;
-            let scores = q
-                .add(bias("u")?)?
-                .matmul(k.transpose_axes(&[0, 1, 3, 2])?)?
-                .add(bd)?
-                .multiply(array!(1. / (r as f32).sqrt()))?
-                .add(&mask)?;
-            let y = ops::softmax_axis(scores, -1, None)?
-                .matmul(v)?
-                .transpose_axes(&[0, 2, 1, 3])?
-                .reshape(&[1, 2, d])?;
-            x = x.add(self.w.mixed_linear(&format!("{att}.o_proj"), &y)?)?;
-            let c = format!("{p}.conv");
-            let z = self.w.norm(&format!("{p}.norm_conv"), &x)?;
-            let z = self.pointwise(&c, 1, &z)?;
-            let z = z
-                .index((.., .., ..d))
-                .multiply(nn::sigmoid(z.index((.., .., d..)))?)?;
-            let b = self.append(c.clone(), &z, 1, n(&self.c, "conv_kernel_size") - 1)?;
-            let z = ops::conv1d(
-                b,
-                self.w.at(&format!("{c}.depthwise_conv_weight")),
-                1,
-                0,
-                1,
-                d,
-            )?;
-            let z = self.pointwise(&c, 2, &nn::silu(self.w.norm(&format!("{c}.norm"), &z)?)?)?;
-            x = self
-                .w
-                .norm(&format!("{p}.norm_out"), &self.ff(&p, 2, &x.add(z)?)?)?;
+            #[cfg(test)]
+            block_probe::input(i, &x, &mask, &self.buffers);
+            x = self.encoder_block(i, x, &mask)?;
+            #[cfg(test)]
+            block_probe::output(i, &x, &self.buffers);
         }
         self.seen += 2;
+        Ok(x)
+    }
+    fn encoder_block(&mut self, i: i32, mut x: A, mask: &A) -> Result<A> {
+        let h = n(&self.c, "num_attention_heads");
+        let d = n(&self.c, "hidden_size");
+        let r = d / h;
+        let hist = n(&self.c, "sliding_window") - 1;
+        let l = hist + 2;
+        let p = format!("layers.{i}");
+        x = self.ff(&p, 1, &x)?;
+        let a = self.w.norm(&format!("{p}.norm_self_att"), &x)?;
+        let att = format!("{p}.self_attn");
+        let proj = |s: &str| -> Result<A> {
+            Ok(self
+                .w
+                .linear(&format!("{att}.{s}_proj"), &a)?
+                .reshape(&[1, 2, h, r])?
+                .transpose_axes(&[0, 2, 1, 3])?)
+        };
+        let (q, k, v) = if self.packed {
+            let qkv = self
+                .w
+                .mixed_linear(&format!("{att}.qkv"), &a)?
+                .reshape(&[1, 2, 3, h, r])?
+                .transpose_axes(&[2, 0, 3, 1, 4])?;
+            (qkv.index(0), qkv.index(1), qkv.index(2))
+        } else {
+            (proj("q")?, proj("k")?, proj("v")?)
+        };
+        let k = self.append(format!("k{i}"), &k, 2, hist)?;
+        let v = self.append(format!("v{i}"), &v, 2, hist)?;
+        let bias = |s: &str| self.w.at(&format!("{att}.bias_{s}")).reshape(&[1, h, 1, r]);
+        let rel = &self.relative_keys[i as usize];
+        let bd = q.add(bias("v")?)?.matmul(rel)?;
+        // Relative shift for a two-frame query: row zero starts one column later.
+        let bd = cat(
+            &bd.index((.., .., 0..1, 1..l + 1)),
+            &bd.index((.., .., 1..2, ..l)),
+            2,
+        )?;
+        let scores = q
+            .add(bias("u")?)?
+            .matmul(k.transpose_axes(&[0, 1, 3, 2])?)?
+            .add(bd)?
+            .multiply(array!(1. / (r as f32).sqrt()))?
+            .add(mask)?;
+        let y = ops::softmax_axis(scores, -1, None)?
+            .matmul(v)?
+            .transpose_axes(&[0, 2, 1, 3])?
+            .reshape(&[1, 2, d])?;
+        x = x.add(self.w.mixed_linear(&format!("{att}.o_proj"), &y)?)?;
+        let c = format!("{p}.conv");
+        let z = self.w.norm(&format!("{p}.norm_conv"), &x)?;
+        let z = self.pointwise(&c, 1, &z)?;
+        let z = z
+            .index((.., .., ..d))
+            .multiply(nn::sigmoid(z.index((.., .., d..)))?)?;
+        let b = self.append(c.clone(), &z, 1, n(&self.c, "conv_kernel_size") - 1)?;
+        let z = ops::conv1d(
+            b,
+            self.w.at(&format!("{c}.depthwise_conv_weight")),
+            1,
+            0,
+            1,
+            d,
+        )?;
+        let z = self.pointwise(&c, 2, &nn::silu(self.w.norm(&format!("{c}.norm"), &z)?)?)?;
+        x = self
+            .w
+            .norm(&format!("{p}.norm_out"), &self.ff(&p, 2, &x.add(z)?)?)?;
         Ok(x)
     }
     fn pointwise(&self, prefix: &str, index: i32, x: &A) -> Result<A> {
@@ -288,6 +302,8 @@ impl Listener {
     }
     fn ff(&self, p: &str, i: i32, x: &A) -> Result<A> {
         let a = self.w.norm(&format!("{p}.norm_feed_forward{i}"), x)?;
+        #[cfg(test)]
+        probe::record(&a);
         let b = nn::silu(
             self.w
                 .mixed_linear(&format!("{p}.feed_forward{i}.linear1"), &a)?,
@@ -397,3 +413,11 @@ fn listener_contention() -> Result<()> {
     drop(request);
     cpu.join().unwrap()
 }
+
+#[cfg(test)]
+mod probe;
+
+#[cfg(test)]
+mod block_probe;
+
+pub mod ane;

@@ -139,3 +139,9 @@ pub fn memory_snapshot(stage: &str) {
     }
     eprintln!("{stage} MLX bytes active={active} cached={cached} peak={peak}");
 }
+
+/// Ignore absent or stale local Core ML exports after a model update.
+pub fn prepared(graph: &Path, weights: &Path) -> bool {
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified());
+    matches!((modified(&graph.join("coremldata.bin")),modified(weights)),(Ok(built),Ok(source)) if built>=source)
+}

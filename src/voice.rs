@@ -69,6 +69,7 @@ pub struct Voice {
     reference: Vec<u32>,
     codec: Option<A>,
     decoder_prefix: DecoderState,
+    wave: Option<crate::wave::Wave>,
     chunks: (usize, usize),
 }
 impl Voice {
@@ -132,6 +133,18 @@ impl Voice {
             speaker,
             reference,
             codec,
+            wave: if dir == Path::new("models/qwen-base")
+                && [2, 4].into_iter().all(|n| {
+                    prepared(
+                        Path::new(&format!("target/ane/phase{n}.mlmodelc")),
+                        &dir.join("speech_tokenizer/model.safetensors"),
+                    )
+                }) {
+                eprintln!("Using Core ML waveform decoder");
+                Some(crate::wave::Wave::new(&decoder_prefix.waveform_seed()?)?)
+            } else {
+                None
+            },
             decoder_prefix,
             chunks: (2, 4),
         })
@@ -139,16 +152,16 @@ impl Voice {
     pub fn stream(
         &mut self,
         text: &str,
-        cancelled: impl FnMut() -> bool,
-        output: impl FnMut(Vec<f32>) -> Result<()>,
+        cancelled: impl Fn() -> bool + Sync,
+        output: impl FnMut(Vec<f32>) -> Result<()> + Send,
     ) -> Result<()> {
         self.stream_scheduled(text, cancelled, output, || false)
     }
     pub(crate) fn stream_scheduled(
         &mut self,
         text: &str,
-        mut cancelled: impl FnMut() -> bool,
-        mut output: impl FnMut(Vec<f32>) -> Result<()>,
+        cancelled: impl Fn() -> bool + Sync,
+        mut output: impl FnMut(Vec<f32>) -> Result<()> + Send,
         low_audio: impl Fn() -> bool,
     ) -> Result<()> {
         if cancelled() {
@@ -183,51 +196,103 @@ impl Voice {
         let mut decoder = self.decoder_prefix.clone();
         let mut frames = Vec::with_capacity(self.chunks.1);
         let mut chunk_size = self.chunks.0;
-        while !cancelled() {
-            // Four single codec passes plus a waveform pass normally cost five
-            // turns for four playback frames. Pair up to two when the queue
-            // is low, checking cancellation and elapsed time between them.
-            timed("codec", || {
-                let start = Instant::now();
-                let limit = if low_audio() { 2 } else { 1 };
-                for step in 0..limit.min(chunk_size - frames.len()) {
-                    if cancelled()
-                        || state.is_finished()
-                        || step > 0 && start.elapsed() >= PAIR_LIMIT
-                    {
+        let wave = self.wave.as_mut().filter(|_| self.chunks == (2, 4));
+        let offload = wave.is_some();
+        std::thread::scope(|scope| -> Result<()> {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<f32>, usize)>(1);
+            let stop = &cancelled;
+            let worker = scope.spawn(move || -> Result<()> {
+                let mut wave = wave;
+                let mut reset = true;
+                for (input, n) in rx {
+                    if stop() {
                         break;
                     }
-                    if let Some(chunk) = state.next_chunk(&mut m.talker, 1)? {
-                        frames.extend(chunk);
+                    let start = Instant::now();
+                    let pcm = match &mut wave {
+                        Some(wave) => wave.render(&input, n, reset)?,
+                        None => input,
+                    };
+                    reset = false;
+                    if offload && profiling() {
+                        eprintln!("Core ML frames={n} render={:?}", start.elapsed());
+                    }
+                    if !stop() {
+                        output(pcm)?;
                     }
                 }
                 Ok(())
-            })?;
-            if frames.len() >= chunk_size || state.is_finished() && !frames.is_empty() {
-                if cancelled() {
-                    break;
-                }
-                let pcm = timed("waveform", || {
-                    Ok(m.decoder.decode_chunk(&frames, &mut decoder)?)
-                })?;
-                ensure!(
-                    pcm.len() == frames.len() * m.samples_per_frame,
-                    "unexpected decoder output length"
-                );
-                if !cancelled() {
-                    let delivery = Instant::now();
-                    output(pcm)?;
-                    if profiling() {
-                        eprintln!("tts delivery={:?}", delivery.elapsed());
+            });
+            let generation = (|| -> Result<()> {
+                while !cancelled() {
+                    let ready = timed("codec", || {
+                        let start = Instant::now();
+                        let limit = if low_audio() { 2 } else { 1 };
+                        for step in 0..limit.min(chunk_size - frames.len()) {
+                            if cancelled()
+                                || state.is_finished()
+                                || step > 0 && start.elapsed() >= PAIR_LIMIT
+                            {
+                                break;
+                            }
+                            if let Some(chunk) = state.next_chunk(&mut m.talker, 1)? {
+                                frames.extend(chunk);
+                            }
+                        }
+                        if !cancelled()
+                            && !frames.is_empty()
+                            && (frames.len() == chunk_size || state.is_finished())
+                        {
+                            if !offload {
+                                return Ok(None);
+                            }
+                            let h = m
+                                .decoder
+                                .waveform_input(&frames, &mut decoder)?
+                                .transpose_axes(&[0, 2, 1])?
+                                .contiguous()?;
+                            h.eval()?;
+                            Ok(Some(h.as_slice::<f32>().to_vec()))
+                        } else {
+                            Ok(None)
+                        }
+                    })?;
+                    let ready = if !offload
+                        && !cancelled()
+                        && !frames.is_empty()
+                        && (frames.len() == chunk_size || state.is_finished())
+                    {
+                        Some(timed("waveform", || {
+                            Ok(m.decoder.decode_chunk(&frames, &mut decoder)?)
+                        })?)
+                    } else {
+                        ready
+                    };
+                    if let Some(input) = ready {
+                        if !offload {
+                            ensure!(
+                                input.len() == frames.len() * m.samples_per_frame,
+                                "unexpected decoder output length"
+                            );
+                        }
+                        if tx.send((input, frames.len())).is_err() {
+                            break;
+                        }
+                        chunk_size = self.chunks.1;
+                        frames.clear();
+                    }
+                    if state.is_finished() {
+                        break;
                     }
                 }
-                chunk_size = self.chunks.1;
-                frames.clear();
-            }
-            if state.is_finished() {
-                break;
-            }
-        }
+                Ok(())
+            })();
+            drop(tx);
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("Core ML worker panicked"))??;
+            generation
+        })?;
         if profiling() {
             eprintln!("tts predictor total={:?}", state.predictor_time);
         }

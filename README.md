@@ -1,5 +1,56 @@
 # fvoice
 
+## First run on a new Mac
+
+Use an Apple Silicon Mac running macOS Tahoe 26 or later. This setup uses
+the 4B model and was tested on a 16 GB M1. Allow at least 20 GB free for
+weights, builds and model caches, plus space for Xcode. Keep several GB
+free on the startup disk even if the checkout is on an external drive.
+
+1. Install Xcode, open it once and install the Metal Toolchain in Xcode
+   Settings → Components. Install Rust with Cargo, CMake and the Hugging
+   Face CLI (`hf`). The build also uses Swift and Ruby.
+2. Clone the repo and download the two model bundles. If you already have
+   this checkout, start in its root and skip the first two commands.
+
+```sh
+git clone https://github.com/newforestdev/fvoice.git
+cd fvoice
+hf download AmphionLive/AmphionLive-1.0-4B-MLX-4bit \
+  --revision 284e4889d00ff41fb66a0cc86111dc07788b45f6 \
+  --local-dir ../fvoice-models/AmphionLive-1.0-4B-MLX-4bit
+hf download mlx-community/Qwen3-TTS-12Hz-0.6B-Base-4bit \
+  --revision 0d6bb6fe33f92d47a507e23b9148940e8366ab5b \
+  --local-dir models/qwen-base
+```
+
+3. Build and test with the included recording. Stay in the repo root.
+
+```sh
+./bootstrap.sh
+./target/release/speech bench --backbone 4b --frames 127 \
+  --input validation/question.wav --voice-ref validation/voice.wav \
+  --output target/reply.wav
+afplay target/reply.wav
+```
+
+Check for `Using asynchronous Core ML Listener` and `Using Core ML waveform decoder`.
+The reply should name Paris. Allow several minutes for the first compilation.
+If either message is missing, check the model paths and rerun `./bootstrap.sh`.
+The executable can use Metal when compiled bundles are missing. It does
+not download weights or rebuild missing bundles itself.
+
+4. Start a conversation, grant microphone permission and wait for “Listening”.
+
+```sh
+./target/release/speech live --backbone 4b --voice-ref validation/voice.wav
+```
+
+Press Ctrl-C to stop. Keep `--backbone 4b` unless you also installed the
+default 9B model.
+
+## Models and commands
+
 Run from this directory on Apple Silicon with macOS Tahoe 26 or newer. Keep mlx.metallib beside speech.
 The default paths use the adjacent `AmphionLive/mac/models` bundle and
 `models/qwen-base`. If the Amphion bundle is absent, the CLI also checks
@@ -41,7 +92,14 @@ The session API is in src/session.rs. Acknowledge incremental played sample coun
 and flush the host playback queue on Cancelled. Attention retains the initial 128 positions
 and a rolling suffix after 4096 positions.
 
-Run `./bootstrap.sh` to build the release binary. The project Cargo configuration
+## Build details
+
+Bootstrap exports Core ML bundles locally for the default 4B and Qwen Base
+models. Rerun it after replacing weights. Custom paths use Metal for the
+corresponding component. The 9B Listener stays on Metal. See the
+[combined replays](validation/ane-both/README.md).
+
+The project Cargo configuration
 targets macOS 26.0 for Rust and the MLX source build. CMake respects Cargo's
 job count, so `cargo build --release --locked -j 4` also limits native
 compilation on memory-constrained machines. The MLX bindings and Qwen

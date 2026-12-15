@@ -1,0 +1,19 @@
+Using voice transcript validation/voice.txt
+session ready in 11.713s
+frame 38 1, 2, 3, 4, 5, 6, 7,
+first PCM frame 58, elapsed 4.942 s, 141 ms since last active frame
+8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20.yield to queue flush 14.833µs
+
+frame 126 cancelled 1, played 128640, discarded 21120 samples
+frame 166 1, 2, 3, 4, 5, 6, 7,
+first PCM frame 185, elapsed 17.771 s, 80 ms since last active frame
+ 8yield to queue flush 12.542µs
+
+frame 188 cancelled 2, played 3840, discarded 0 samples
+mean 96.03 ms, max 306.95 ms
+202 frames, ms p50 92.66 p95 145.51 p99 221.80, missed 143 (>80 ms), 10.41 frames/s compute
+backlog peak 3395.2 ms, final 3368.3 ms, net 208.4 ms/s of input, longest late run 164 frames, 18 recoveries
+empty playback frames during reply 2
+estimated real-time playback gaps 20 (1672.7 ms total)
+peak queued 30720 samples, 0 output starvation transitions
+peak MLX allocation 5.253 GiB

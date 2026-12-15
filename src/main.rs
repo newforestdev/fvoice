@@ -268,17 +268,30 @@ fn duplex(a: &Args, model_dir: &Path, system: &str, stop: Arc<AtomicBool>) -> Re
     let live = a.mode == Mode::Live;
     let bench = a.mode == Mode::Bench;
     let tts = !a.no_tts && (!bench || a.voice_ref.is_some());
-    let input = if live || bench && a.input.is_none() {
+    let mut input = if live || bench && a.input.is_none() {
         vec![]
     } else {
         a.input()?
     };
     let opening = Instant::now();
-    let mut session = Session::open(
+    let listener_dir = std::env::var_os("FVOICE_ANE_LISTENER")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let models = PathBuf::from("target/ane24");
+            let weights = model_dir.join("encoder/encoder_mlx.safetensors");
+            (model_dir == default_model("4b")
+                && (0..4).all(|i| prepared(&models.join(format!("stack{i}.mlmodelc")), &weights)))
+            .then_some(models)
+        });
+    if listener_dir.is_some() {
+        eprintln!("Using asynchronous Core ML Listener");
+    }
+    let (mut session, encoder) = Session::open_pipeline(
         model_dir,
         system,
         if tts { Some(a.reference()?) } else { None },
         a.mock_tool,
+        listener_dir.as_deref(),
     )?;
     eprintln!("session ready in {:.3}s", opening.elapsed().as_secs_f64());
     let mut trace = a.trace.as_ref().map(fs::File::create).transpose()?;
@@ -293,7 +306,7 @@ fn duplex(a: &Args, model_dir: &Path, system: &str, stop: Arc<AtomicBool>) -> Re
     };
     let mut log = a.transcript.as_ref().map(fs::File::create).transpose()?;
     let (send, lines) = mpsc::sync_channel(16);
-    let device = if live {
+    let mut device = if live {
         thread::spawn(move || {
             for s in io::stdin().lines().map_while(Result::ok) {
                 if send.send(s).is_err() {
@@ -326,6 +339,45 @@ fn duplex(a: &Args, model_dir: &Path, system: &str, stop: Arc<AtomicBool>) -> Re
     let mut last = 0;
     let mut control = vec![];
     let clock = Instant::now();
+    let encoded = encoder.map(|mut encoder| {
+        let mut receive = device.as_mut().map(|d| d.detach_input());
+        let gain = a.mic_gain;
+        let pcm = std::mem::take(&mut input);
+        // A rendezvous permits only one in-flight frame beyond the consumer.
+        let (tx, rx) = mpsc::sync_channel(0);
+        let handle = thread::spawn(move || {
+            for i in 0.. {
+                let (arrival, frame) = if let Some(next) = receive.as_mut() {
+                    let Some((when, x)) = next() else { break };
+                    (Some(when), x.map(|v| (v * gain).clamp(-1., 1.)))
+                } else {
+                    if i >= total && bench || i >= total + 1500 {
+                        break;
+                    }
+                    let deadline = clock + Duration::from_millis(i as u64 * 80);
+                    let paced = tts && !bench;
+                    if paced {
+                        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                    }
+                    let mut frame = [0.; FRAME];
+                    if let Some(x) = pcm.get(i * FRAME..) {
+                        let len = x.len().min(FRAME);
+                        frame[..len].copy_from_slice(&x[..len]);
+                    }
+                    (paced.then_some(deadline), frame)
+                };
+                let t = Instant::now();
+                let result = encoder
+                    .step(&frame)
+                    .map(|row| (arrival, frame, row, t.elapsed()));
+                let failed = result.is_err();
+                if tx.send(result).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        (rx, handle)
+    });
     let mut backlog = Backlog::default();
     let mut started = None;
     let mut deliveries = DeliveryClock::default();
@@ -347,7 +399,36 @@ fn duplex(a: &Args, model_dir: &Path, system: &str, stop: Arc<AtomicBool>) -> Re
         // callback need not wait for another Listener + Thinker pass.
         let poll = Duration::from_millis(if session.busy() { 5 } else { 80 });
         let mut arrival = None;
-        let captured = if let Some(d) = &device {
+        let mut features = None;
+        let captured = if let Some((rx, _)) = &encoded {
+            match rx.recv_timeout(poll) {
+                Ok(item) => {
+                    let (when, x, row, elapsed) = item?;
+                    arrival = when;
+                    frame = x;
+                    features = Some((row, elapsed));
+                    last_capture = Instant::now();
+                    if let Some(d) = &device {
+                        let lost = d.stats.dropped.load(Ordering::Relaxed);
+                        if lost > drops {
+                            eprintln!(
+                                "capture overload: {lost} microphone frames dropped in total"
+                            );
+                            drops = lost;
+                        }
+                    }
+                    true
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    ensure!(
+                        last_capture.elapsed() < Duration::from_secs(5),
+                        "Listener timed out"
+                    );
+                    false
+                }
+                Err(_) => anyhow::bail!("Listener worker stopped"),
+            }
+        } else if let Some(d) = &device {
             match d.receive(poll) {
                 Ok((when, x)) => {
                     arrival = Some(when);
@@ -422,7 +503,9 @@ fn duplex(a: &Args, model_dir: &Path, system: &str, stop: Arc<AtomicBool>) -> Re
             last = p.played;
         }
         let t = Instant::now();
-        let events = if captured {
+        let events = if let Some((row, elapsed)) = features {
+            session.process_encoded(&frame, arrival.unwrap_or(t), &row, elapsed)?
+        } else if captured {
             session.process_at(&frame, arrival.unwrap_or(t))?
         } else {
             session.poll()?
@@ -569,6 +652,12 @@ fn duplex(a: &Args, model_dir: &Path, system: &str, stop: Arc<AtomicBool>) -> Re
             stats.dropped.load(Ordering::Relaxed),
             stats.high.load(Ordering::Relaxed)
         );
+    }
+    if let Some((rx, handle)) = encoded {
+        drop(rx);
+        handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("Listener worker panicked"))?;
     }
     session.close();
     if let Some(w) = writer {

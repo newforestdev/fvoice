@@ -1,0 +1,287 @@
+placement l1 reduce ANE
+placement l2 elementwise ANE
+placement l3 elementwise ANE
+placement l4 reduce ANE
+placement l5 elementwise ANE
+placement l6 elementwise ANE
+placement norm_feed_forward1_constant_in_scale load_constant unknown
+placement norm_feed_forward1_constant_in_bias load_constant unknown
+placement norm_feed_forward1_mul_out elementwise unknown
+placement norm_feed_forward1 elementwise ANE
+placement feed_forward1.linear1.weight convolution ANE
+placement l9 activation ANE
+placement l10 elementwise ANE
+placement feed_forward1.linear2.weight convolution ANE
+placement l12 elementwise ANE
+placement l13 elementwise ANE
+placement l14 reduce ANE
+placement l15 elementwise ANE
+placement l16 elementwise ANE
+placement l17 reduce ANE
+placement l18 elementwise ANE
+placement l19 elementwise ANE
+placement norm_self_att_constant_in_scale load_constant unknown
+placement norm_self_att_constant_in_bias load_constant unknown
+placement norm_self_att_mul_out elementwise unknown
+placement norm_self_att elementwise ANE
+placement self_attn.qkv.weight convolution ANE
+placement l22 slice ANE
+placement l23 reshape ANE
+placement l24 transpose ANE
+placement l25 slice ANE
+placement l26 reshape ANE
+placement l27 transpose ANE
+placement l28 slice ANE
+placement l29 reshape ANE
+placement l30 transpose ANE
+placement l31 general_concat ANE
+placement next0 slice ANE
+placement l33 general_concat ANE
+placement next1 slice ANE
+placement l35 load_constant ANE
+placement l36 elementwise ANE
+placement l37 load_constant ANE
+placement l38 elementwise ANE
+placement l39 load_constant ANE
+placement l40 batch_matmul ANE
+placement l41 slice ANE
+placement l42 slice ANE
+placement l43 slice ANE
+placement l44 slice ANE
+placement l45 batch_matmul ANE
+placement l46 general_concat ANE
+placement l47 elementwise ANE
+placement l48 elementwise ANE
+placement l49 elementwise ANE
+placement l50 softmax_nd ANE
+placement l51 batch_matmul ANE
+placement l52 transpose ANE
+placement l53 reshape ANE
+placement self_attn.o_proj.weight convolution ANE
+placement l55 elementwise ANE
+placement l56 reduce ANE
+placement l57 elementwise ANE
+placement l58 elementwise ANE
+placement l59 reduce ANE
+placement l60 elementwise ANE
+placement l61 elementwise ANE
+placement norm_conv_constant_in_scale load_constant unknown
+placement norm_conv_constant_in_bias load_constant unknown
+placement norm_conv_mul_out elementwise unknown
+placement norm_conv elementwise ANE
+placement conv.pointwise_conv1_weight convolution ANE
+placement l64 slice ANE
+placement l65 activation ANE
+placement l66 slice ANE
+placement l67 elementwise ANE
+placement l68 general_concat ANE
+placement next2 slice ANE
+placement conv.depthwise_conv_weight convolution ANE
+placement l71 reduce ANE
+placement l72 elementwise ANE
+placement l73 elementwise ANE
+placement l74 reduce ANE
+placement l75 elementwise ANE
+placement l76 elementwise ANE
+placement conv.norm_constant_in_scale load_constant unknown
+placement conv.norm_constant_in_bias load_constant unknown
+placement conv.norm_mul_out elementwise unknown
+placement conv.norm elementwise ANE
+placement l78 activation ANE
+placement l79 elementwise ANE
+placement conv.pointwise_conv2_weight convolution ANE
+placement l81 elementwise ANE
+placement l82 reduce ANE
+placement l83 elementwise ANE
+placement l84 elementwise ANE
+placement l85 reduce ANE
+placement l86 elementwise ANE
+placement l87 elementwise ANE
+placement norm_feed_forward2_constant_in_scale load_constant unknown
+placement norm_feed_forward2_constant_in_bias load_constant unknown
+placement norm_feed_forward2_mul_out elementwise unknown
+placement norm_feed_forward2 elementwise ANE
+placement feed_forward2.linear1.weight convolution ANE
+placement l90 activation ANE
+placement l91 elementwise ANE
+placement feed_forward2.linear2.weight convolution ANE
+placement l93 elementwise ANE
+placement l94 elementwise ANE
+placement l95 reduce ANE
+placement l96 elementwise ANE
+placement l97 elementwise ANE
+placement l98 reduce ANE
+placement l99 elementwise ANE
+placement l100 elementwise ANE
+placement y_constant_in_scale load_constant unknown
+placement y_constant_in_bias load_constant unknown
+placement y_mul_out elementwise unknown
+placement y elementwise ANE
+single next0 relative_L2 0.000249551555462524 peak 0.005097150802612305
+single next1 relative_L2 0.0002825343258035962 peak 0.0022165775299072266
+single next2 relative_L2 0.00042485680578468744 peak 0.1503620147705078
+single y relative_L2 0.0008174079188971261 peak 0.14300537109375
+stream next0 relative_L2 0.0006270457690979104 peak 0.005097150802612305
+stream next1 relative_L2 0.0008426500754234807 peak 0.0022165775299072266
+stream next2 relative_L2 0.000773830129349074 peak 0.11911201477050781
+stream y relative_L2 0.0008356498624466438 peak 0.14300537109375
+coreml,block,1.533583
+coreml,block,1.388375
+coreml,block,1.332333
+coreml,block,1.3465
+coreml,block,1.335292
+coreml,block,1.328291
+coreml,block,1.363
+coreml,block,1.35
+coreml,block,1.357875
+coreml,block,1.335
+coreml,block,1.386667
+coreml,block,1.333417
+coreml,block,1.336917
+coreml,block,1.338583
+coreml,block,1.337291
+coreml,block,1.350959
+coreml,block,1.327291
+coreml,block,1.343542
+coreml,block,1.328333
+coreml,block,1.345208
+coreml,block,1.368292
+coreml,block,1.32825
+coreml,block,1.339125
+coreml,block,1.334792
+coreml,block,1.327375
+coreml,block,1.318667
+coreml,block,1.285792
+coreml,block,1.238917
+coreml,block,1.232083
+coreml,block,1.250292
+coreml,block,1.257125
+coreml,block,1.25225
+coreml,block,1.258125
+coreml,block,1.250208
+coreml,block,1.24775
+coreml,block,1.252625
+coreml,block,1.240167
+coreml,block,1.242541
+coreml,block,1.246042
+coreml,block,1.239958
+coreml,block,1.234375
+coreml,block,1.221292
+coreml,block,1.22775
+coreml,block,1.225209
+coreml,block,1.229792
+coreml,block,1.212084
+coreml,block,1.247542
+coreml,block,1.249708
+coreml,block,1.230291
+coreml,block,1.211375
+coreml,block,1.214583
+coreml,block,1.21875
+coreml,block,1.239416
+coreml,block,1.212375
+coreml,block,1.231667
+coreml,block,1.203459
+coreml,block,1.203708
+coreml,block,1.207584
+coreml,block,1.212625
+coreml,block,1.204625
+coreml,block,1.19625
+coreml,block,1.205541
+coreml,block,1.198917
+coreml,block,1.196959
+coreml,block,1.200041
+coreml,block,1.204375
+coreml,block,1.198375
+coreml,block,1.19275
+coreml,block,1.193708
+coreml,block,1.215667
+coreml,block,1.200542
+coreml,block,1.221541
+coreml,block,1.223542
+coreml,block,1.207333
+coreml,block,1.195334
+coreml,block,1.19775
+coreml,block,1.1985
+coreml,block,1.200125
+coreml,block,1.195875
+coreml,block,1.201375
+coreml,block,1.1885
+coreml,block,1.202917
+coreml,block,1.203583
+coreml,block,1.1945
+coreml,block,1.199416
+coreml,block,1.198667
+coreml,block,1.197792
+coreml,block,1.194834
+coreml,block,1.195834
+coreml,block,1.195458
+coreml,block,1.197209
+coreml,block,1.195666
+coreml,block,1.202333
+coreml,block,1.203291
+coreml,block,1.215208
+coreml,block,1.215125
+coreml,block,1.195916
+coreml,block,1.199417
+coreml,block,1.194833
+coreml,block,1.211666
+coreml,block,1.203625
+coreml,block,1.198708
+coreml,block,1.202542
+coreml,block,1.201958
+coreml,block,1.209
+coreml,block,1.196916
+coreml,block,1.19725
+coreml,block,1.197959
+coreml,block,1.197042
+coreml,block,1.191834
+coreml,block,1.196167
+coreml,block,1.206375
+coreml,block,1.198167
+coreml,block,1.201042
+coreml,block,1.198583
+coreml,block,1.200209
+coreml,block,1.216959
+coreml,block,1.197625
+coreml,block,1.1965
+coreml,block,1.204834
+coreml,block,1.222875
+coreml,block,1.2005
+coreml,block,1.202958
+coreml,block,1.211375
+coreml,block,1.211917
+coreml,block,1.198208
+coreml,block,1.203125
+coreml,block,1.212084
+coreml,block,1.192417
+coreml,block,1.199208
+coreml,block,1.205834
+coreml,block,1.199625
+coreml,block,1.193
+coreml,block,1.202792
+coreml,block,1.20675
+coreml,block,1.214208
+coreml,block,1.200042
+coreml,block,1.197333
+coreml,block,1.202792
+coreml,block,1.215875
+coreml,block,1.192666
+coreml,block,1.199708
+coreml,block,1.196417
+coreml,block,1.200917
+coreml,block,1.203125
+coreml,block,1.195667
+coreml,block,1.196708
+coreml,block,1.194042
+coreml,block,1.212958
+coreml,block,1.201583
+coreml,block,1.203209
+coreml,block,1.187375
+coreml,block,1.201792
+coreml,block,1.227208
+coreml,block,1.196041
+coreml,block,1.215917
+coreml,block,1.199875
+coreml,block,1.2365
+coreml,block,1.286084
+coreml,block,1.210541

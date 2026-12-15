@@ -154,6 +154,18 @@ fn device(input: bool, name: Option<&str>) -> Result<cpal::Device> {
     .context("no default device")
 }
 impl Live {
+    /// Hand the bounded microphone queue to the inference worker.
+    pub fn detach_input(
+        &mut self,
+    ) -> impl FnMut() -> Option<(std::time::Instant, [f32; 1280])> + Send + 'static {
+        let receiver = std::mem::replace(&mut self.frames, mpsc::channel().1);
+        let stats = self.stats.clone();
+        move || {
+            let frame = receiver.recv().ok()?;
+            stats.queued.fetch_sub(1, Relaxed);
+            Some(frame)
+        }
+    }
     pub fn receive(
         &self,
         timeout: std::time::Duration,
