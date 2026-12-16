@@ -358,6 +358,8 @@ pub struct Session {
     generated: usize,
     played: usize,
     events: Vec<Event>,
+    direct: bool,
+    questions: VecDeque<String>,
     inserts: VecDeque<String>,
     lag: f32,
     quiet: usize,
@@ -456,6 +458,8 @@ impl Session {
             generated: 0,
             played: 0,
             events: vec![],
+            direct: false,
+            questions: VecDeque::new(),
             inserts: VecDeque::new(),
             lag: 0.,
             quiet: 0,
@@ -542,6 +546,27 @@ impl Session {
         }
         Ok(())
     }
+    pub fn answer_directly(&mut self, question: &str) {
+        self.questions.push_back(message(
+            "user",
+            &format!("Answer briefly yourself without tools. If unsure, say so. {question}"),
+        ));
+    }
+    fn select_token(&self, logits: &A, first: bool) -> Result<u32> {
+        let token = best(logits)?;
+        let allowed = |id| !(self.direct && id == self.tool_open || first && id == self.pad);
+        if allowed(token) {
+            return Ok(token);
+        }
+        Ok(logits
+            .as_slice::<f32>()
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| allowed(*i as u32))
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as u32)
+    }
     pub fn inject(&mut self, s: &str) {
         self.inserts.push_back(message("user", s))
     }
@@ -560,6 +585,9 @@ impl Session {
         }
     }
     pub fn busy(&self) -> bool {
+        !self.questions.is_empty() || self.busy_except_questions()
+    }
+    fn busy_except_questions(&self) -> bool {
         self.active || self.tool.is_some() || !self.inserts.is_empty() || self.result_wait.is_some()
     }
     pub fn cancel(&mut self) {
@@ -606,6 +634,7 @@ impl Session {
         }
         self.active = false;
         self.open = false;
+        self.direct = false;
         self.tool = None;
         self.prev = self.pad;
         self.jobs = 0;
@@ -791,6 +820,7 @@ impl Session {
             && self.tool.is_none()
             && !self.consume
             && self.replay.is_empty()
+            && self.questions.is_empty()
             && self.inserts.is_empty()
             && self.result_wait.is_none()
             && self.prev == self.pad;
@@ -849,7 +879,21 @@ impl Session {
             self.quiet += 1;
             self.run = 0
         }
-        while let Some(s) = self.inserts.pop_front() {
+        if !self.busy_except_questions()
+            && !self.consume
+            && self.replay.is_empty()
+            && self.quiet >= 3
+        {
+            if let Some(question) = self.questions.pop_front() {
+                self.direct = true;
+                self.result_wait = Some(0);
+                self.prefill(&question)?;
+            }
+        }
+        while !self.direct {
+            let Some(s) = self.inserts.pop_front() else {
+                break;
+            };
             self.prefill(&s)?
         }
         let fusion = Instant::now();
@@ -927,7 +971,7 @@ impl Session {
             self.cancel();
             return self.poll();
         }
-        let mut tok = best(&logits)?;
+        let mut tok = self.select_token(&logits, false)?;
         let b = &self.preset["bias_window"];
         // Offer the model its trained start bias sooner after sustained speech.
         // The model must still choose im_start. Yield settings are unchanged.
@@ -1037,23 +1081,15 @@ impl Session {
                 self.run = 0;
                 self.force = false;
                 self.answered = true;
-                self.result_wait = None;
+                if self.inserts.is_empty() {
+                    self.result_wait = None;
+                }
                 if let Some(w) = &self.worker {
                     w.epoch.store(self.reply, Ordering::Release)
                 }
                 let ids = self.lm.ids(HEADER)?;
                 let l = self.words(&ids)?;
-                tok = best(&l)?;
-                if tok == self.pad {
-                    tok = l
-                        .as_slice::<f32>()
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| *i != self.pad as usize)
-                        .max_by(|a, b| a.1.total_cmp(b.1))
-                        .unwrap()
-                        .0 as u32
-                }
+                tok = self.select_token(&l, true)?;
             }
             // Spend spare time on at most one extra text-only slot before
             // the first clause. Always process real audio and yield first.
@@ -1089,7 +1125,8 @@ impl Session {
                     break;
                 }
                 let extra = Instant::now();
-                tok = best(&self.words(&[tok])?)?;
+                let extra_logits = self.words(&[tok])?;
+                tok = self.select_token(&extra_logits, false)?;
                 self.decode_cost = estimate(self.decode_cost, extra.elapsed());
             }
         }
@@ -1098,6 +1135,7 @@ impl Session {
         }
         if tok == self.end && self.open {
             self.open = false;
+            self.direct = false;
             self.emit(true)?
         }
         self.prev = tok;

@@ -214,7 +214,15 @@ fn updates(
             other => other?,
         };
         let update: Value = serde_json::from_str(message.to_text()?)?;
-        if update["type"] == "result" {
+        if update["type"] == "task_stopped" {
+            if let Some(id) = update["id"].as_u64() {
+                pending.remove(&id);
+            }
+            if let Some(question) = update["question"].as_str() {
+                session.answer_directly(&clean(question, 500));
+            }
+            ws.send(message)?;
+        } else if update["type"] == "result" {
             let id = update["id"].as_u64().context("missing task id")?;
             ensure!(pending.remove(&id).is_some(), "unknown task");
             session.result(
@@ -377,7 +385,10 @@ Recent DM history follows
             Message::Text(text) => {
                 let ack: Value = serde_json::from_str(&text)?;
                 if let Some(link) = &mut control {
-                    if matches!(ack["type"].as_str(), Some("task" | "failed")) {
+                    if matches!(
+                        ack["type"].as_str(),
+                        Some("task" | "failed" | "cancel_task" | "answer_directly")
+                    ) {
                         link.send(Message::Text(text))?;
                         continue;
                     }

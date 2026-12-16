@@ -242,3 +242,18 @@ Both model paths generated the same short summary. These were single
 runs with simulated playback. Direct reading reduced the peak but lost
 result context. Keep the original summary behavior and investigate
 measured stalls before changing that behavior again.
+
+### Answer a stopped task directly
+
+In a managed phone replay on the M1, a simulated Watchdog accepted
+a delegation and returned the question “What's the capital of France?”
+with the stop acknowledgement. The 4B model said “Paris.” six frames
+later. Plain cancellation produced no further speech. Neither action
+sent another delegation. In single runs of 200 frames paced at 80 ms,
+the respective peaks were eight and six queued frames, both draining
+to zero. Playback acknowledgements were simulated. The mock reader
+reported EOF on teardown after all frames were acknowledged.
+
+Block the tool token only for the requested direct answer. Queue that
+answer until the current turn is clear, invalidate speculative reuse
+and leave ordinary completion summaries on the existing result path.
