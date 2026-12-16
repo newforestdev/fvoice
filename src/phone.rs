@@ -457,6 +457,9 @@ Recent DM history follows
             ))?;
         }
     }
+    if let Some(mut link) = control {
+        let _ = link.close(None);
+    }
     let _ = ws.close(None);
     Ok(())
 }
