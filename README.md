@@ -348,3 +348,19 @@ concise because the voice prompt budgets about 2,400 characters for skills.
 No restart or phone update is needed for index changes. A missing index
 or a read taking over 750 ms leaves the normal delegation tool available.
 The first access to a removable volume may require macOS approval.
+
+### Running under Watchdog
+
+Watchdog supervises a persistent `speech phone --backbone 4b` server
+using the same loopback Funnel listener and phone token. The server
+exits on stdin EOF in managed mode. With `FVOICE_CONTROL` set, agent
+calls start with `agent/2`. The server opens a private Unix socket at
+that path for caller authentication, the selected profile, proposals
+and task updates. Watchdog verifies the signed DM proof and monitors
+accepted Buzz tasks and replies. Audio features, speech and playback
+controls still go directly between the phone and fvoice.
+
+Use Watchdog's voice configuration and matching Steelbeach agent client
+for this mode. Leave the standalone LaunchAgent disabled on that port.
+For independent use, leave FVOICE_CONTROL unset. The CLI, LAN and
+standalone Funnel protocols above remain available.

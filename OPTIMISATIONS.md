@@ -174,3 +174,26 @@ at frame indices 269, 67 and 81 before and 256, 56 and 70 after. First speech
 indices stayed at 35, 43 and 56. These are protocol checks, with no audio
 playback or frame latency measurements. They do not reproduce the original
 failures. Revisit if live logs show incomplete arguments or rejected calls.
+
+### Managed phone transport, 16 December 2026
+
+On a 16 GB M1, a Watchdog WebSocket proxy and a 1,400-character DM
+prefill took about 10 seconds to open Rex. A live iPhone call reached
+the existing 20-frame disconnect limit after 82 receipts. On a paced
+135-frame synthetic image request over a local Unix socket, the serial
+worker averaged 88 ms per frame (P95 108 ms), with peak and final
+receipt age 1,261 ms. Speculatively pairing already queued features
+averaged 80 ms (P95 123 ms), with peak age 942 ms and final age 168 ms.
+Both first spoke at frame 43 and delegated at frame 56. With pairing
+and no DM prefill another live call still reached the limit after 140
+receipts. Neither replay included actual TTS or measured playback gaps.
+
+Keep the original direct phone WebSocket and serial remote inference.
+Supervise the persistent server separately and use a private control
+socket for agent events only. A paced 358-frame standalone loopback
+replay with simulated playback averaged 79 ms (P95 93 ms), with peak
+receipt age 494 ms, final age 205 ms and first speech at frame 40.
+These single runs include transport overhead and variable desktop GPU
+load. Compare on a quiet machine and verify live speech before drawing
+throughput conclusions. Revisit pairing only if direct calls under
+sustained load need extra headroom.
