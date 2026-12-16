@@ -56,8 +56,8 @@ pub fn parse_tool(s: &str) -> Option<(String, Value)> {
     }
     Some((name.into(), args.into()))
 }
-/// Submit complete sentences to TTS. The final emit flushes any remaining
-/// text, including replies without terminal punctuation.
+/// Submit sentences and colon- or semicolon-delimited phrases to TTS.
+/// The final emit flushes any remaining text, even without punctuation.
 fn speech_boundary(text: &str) -> usize {
     if text.contains(['<', '>']) {
         return 0;
@@ -71,13 +71,16 @@ fn speech_boundary(text: &str) -> usize {
         if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
             continue;
         }
-        if matches!(c, '!' | '?') {
+        // Wait for whitespace after a colon or semicolon. The next token
+        // could continue a time, URL or other inline expression.
+        if matches!(c, '!' | '?') || (matches!(c, ':' | ';') && !tail.is_empty()) {
             return end;
         }
         if c == '.' {
             let word = text[..i].split_whitespace().last().unwrap_or("");
             if word.len() <= 1
                 || word.contains('.')
+                || word.contains("://")
                 || matches!(
                     word.to_ascii_lowercase().as_str(),
                     "mr" | "mrs" | "ms" | "dr" | "prof" | "st" | "vs" | "etc"
@@ -1004,10 +1007,27 @@ mod tests {
             assert_eq!(speech_boundary(&list[..i]), 0);
         }
         assert_eq!(speech_boundary(list), list.len());
-        assert_eq!(speech_boundary("Here are two options: tea; or coffee"), 0);
         assert_eq!(speech_boundary("Tea, or coffee? More"), 15);
         assert_eq!(speech_boundary("One sentence. Another"), 13);
         assert_eq!(speech_boundary("第一，第二。"), "第一，第二。".len());
+    }
+    #[test]
+    fn streaming_list_boundaries() {
+        for phrase in [
+            "Sure, here are the 50 U.S. states:",
+            "Alabama, Alaska;",
+            "Arizona, Arkansas.",
+        ] {
+            for (i, _) in phrase.char_indices() {
+                assert_eq!(speech_boundary(&phrase[..i]), 0);
+            }
+            assert_eq!(speech_boundary(&format!("{phrase} Next")), phrase.len());
+        }
+        for text in ["Meet at 10:30", "See https://example.org", "Use a;b"] {
+            for i in 1..=text.len() {
+                assert_eq!(speech_boundary(&text[..i]), 0);
+            }
+        }
     }
     #[test]
     fn stable_speech() {

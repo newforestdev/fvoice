@@ -130,9 +130,11 @@ Python files under validation are optional upstream comparisons only.
 The original validation baseline on M3 Max 48 GB produced the upstream answer on
 frame 33. The latency pass offers the start bias after four quiet frames following
 sustained speech. While the user is quiet, a frame with spare time can produce one
-additional text token before the first sentence. This can change the exact reply.
+additional text token before the first speech phrase. This can change the exact reply.
 The yield head still receives each real input frame. The extra token must fit within 80 ms including queue age, GPU contention
-and a 20% margin on the recent decode cost. Each sentence starts with a copy
+and a 20% margin on the recent decode cost. TTS splits at sentence endings and at
+colons and semicolons followed by whitespace. Commas stay inside the phrase.
+Each phrase starts with a copy
 of the decoder state conditioned on up to eight reference frames. Audio
 decoding starts at two new codec frames and continues in groups of four. Attention and convolution history carry across groups until the phrase ends. Use `--trace timing.csv` for diagnostics.
 The first PCM measurement is a software timestamp. Acoustic latency requires a separate measurement.
