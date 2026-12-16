@@ -234,6 +234,7 @@ fn call(
     token: &str,
     stop: &AtomicBool,
     funnel: bool,
+    socket: Option<&std::net::TcpStream>,
 ) -> Result<()> {
     let config = WebSocketConfig::default()
         .max_message_size(Some(8192))
@@ -299,10 +300,14 @@ Recent DM history follows
         loading.elapsed().as_secs_f32()
     );
     ws.send(Message::text("ready"))?;
+    let mut queued = None;
+    let mut elapsed = Duration::ZERO;
+    let mut peak = Duration::ZERO;
+    let mut paired = 0;
     let mut sequence = 0;
     let mut last = Instant::now();
     while !stop.load(Ordering::Acquire) {
-        let message = match ws.read() {
+        let message = match queued.take().map(Ok).unwrap_or_else(|| ws.read()) {
             Ok(message) => message,
             Err(tungstenite::Error::Io(e))
                 if matches!(
@@ -330,10 +335,40 @@ Recent DM history follows
                 last = Instant::now();
                 let (rms, row) = decode(&data, sequence)?;
                 sequence += 1;
-                if sequence == 1 || sequence % 125 == 0 {
-                    eprintln!("Phone received {sequence} frames");
+                if let (Some(_), Some(socket)) = (&control, socket) {
+                    socket.set_nonblocking(true)?;
+                    let ahead = ws.read();
+                    socket.set_nonblocking(false)?;
+                    queued = match ahead {
+                        Ok(message) => Some(message),
+                        Err(tungstenite::Error::Io(e))
+                            if e.kind() == std::io::ErrorKind::WouldBlock =>
+                        {
+                            None
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
                 }
-                let events = session.remote_frame(&row, rms)?;
+                let events = if let Some(Message::Binary(data)) = &queued {
+                    let (_, next) = decode(data, sequence)?;
+                    session.remote_frame_with_preview(&row, rms, Some(&next))?
+                } else {
+                    session.remote_frame(&row, rms)?
+                };
+                let cost = last.elapsed();
+                peak = peak.max(cost);
+                elapsed += cost;
+                paired += u32::from(session.timing.reused);
+                if sequence % 50 == 0 {
+                    eprintln!(
+                        "Phone received {sequence} frames, mean {} ms, peak {} ms, reused {paired}",
+                        elapsed.as_millis() / 50,
+                        peak.as_millis()
+                    );
+                    elapsed = Duration::ZERO;
+                    peak = Duration::ZERO;
+                    paired = 0;
+                }
                 ws.send(Message::text(
                     json!({"type":"received","count":sequence}).to_string(),
                 ))?;
@@ -484,9 +519,10 @@ pub fn serve(dir: &Path, system: &str, stop: Arc<AtomicBool>) -> Result<()> {
                         &token,
                         &stop,
                         funnel,
+                        None,
                     )
                 } else {
-                    call(stream, dir, system, &token, &stop, funnel)
+                    call(&stream, dir, system, &token, &stop, funnel, Some(&stream))
                 };
                 if let Err(e) = result {
                     eprintln!("Phone session ended: {e}")

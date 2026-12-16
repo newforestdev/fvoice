@@ -197,3 +197,19 @@ These single runs include transport overhead and variable desktop GPU
 load. Compare on a quiet machine and verify live speech before drawing
 throughput conclusions. Revisit pairing only if direct calls under
 sustained load need extra headroom.
+
+A subsequent direct live call using the original serial path ran out
+of headroom at 200 receipts during a delegation. For managed agent calls
+only, reuse the existing causal two-row Thinker path when a complete
+second feature message is already queued. Never wait for a pair or look
+past a control message. The startup prompt contains no prior DM messages.
+Keep the original serial path for standalone calls.
+
+A paced 358-frame direct agent replay with a synthetic control peer,
+three indexed skills and a simulated tool completion averaged 78.8 ms
+per frame (P95 109.9 ms). The queue peaked at nine waiting frames and
+drained by the end. Peak and final receipt ages were 769 and 70 ms.
+First speech was at frame 35, a cancellation at 245, one delegation
+at 256 and spoken completion text at 301. Playback confirmations were
+simulated, so this does not measure speaker gaps. These conditions differ
+from the standalone run. Check sustained calls on the actual device.

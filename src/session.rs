@@ -728,8 +728,17 @@ impl Session {
         self.process_inner(pcm, None, frame_start, None, None)
     }
     pub fn remote_frame(&mut self, row: &[f32], rms: f32) -> Result<Vec<Event>> {
+        self.remote_frame_with_preview(row, rms, None)
+    }
+    pub fn remote_frame_with_preview(
+        &mut self,
+        row: &[f32],
+        rms: f32,
+        next: Option<&[f32]>,
+    ) -> Result<Vec<Event>> {
         ensure!(
             self.remote
+                && next.is_none_or(|r| r.len() == 1024 && r.iter().all(|v| v.is_finite()))
                 && row.len() == 1024
                 && row.iter().all(|v| v.is_finite())
                 && (0.0..=16.0).contains(&rms)
@@ -739,7 +748,7 @@ impl Session {
             Some(rms),
             std::time::Instant::now(),
             Some((row, Duration::ZERO)),
-            None,
+            next,
         )
     }
     pub fn take_phrase(&mut self) -> Option<(u64, usize, String)> {
