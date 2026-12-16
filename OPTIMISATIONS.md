@@ -257,3 +257,18 @@ reported EOF on teardown after all frames were acknowledged.
 Block the tool token only for the requested direct answer. Queue that
 answer until the current turn is clear, invalidate speculative reuse
 and leave ordinary completion summaries on the existing result path.
+
+### Separate overlapping call results
+
+Two simulated Watchdog replies arrived together in a 330-frame
+managed 4B replay on the M1. Queuing them separately still let the
+model mention the cat image twice. Giving each result its short task
+description and asking for just that result produced one image
+announcement followed by the two filenames. Peak backlog was 13
+frames and drained to zero with simulated playback. This checks a
+single pair of tasks and does not establish a general latency change.
+
+The model needs cancellation in its context to avoid claiming a result
+later. A tool message alone prompted an unsolicited spoken reply in
+replay. Keep plain cancellation silent until speech or another update.
+For Answer directly, supply only the replacement question to the model.

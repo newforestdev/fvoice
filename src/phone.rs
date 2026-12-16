@@ -215,18 +215,21 @@ fn updates(
         };
         let update: Value = serde_json::from_str(message.to_text()?)?;
         if update["type"] == "task_stopped" {
-            if let Some(id) = update["id"].as_u64() {
-                pending.remove(&id);
-            }
+            let stopped = update["id"]
+                .as_u64()
+                .and_then(|id| pending.remove(&id).map(|task| (id, task)));
             if let Some(question) = update["question"].as_str() {
                 session.answer_directly(&clean(question, 500));
+            } else if let Some((id, task)) = stopped {
+                session.task_stopped(id, &clean(&task, 100));
             }
             ws.send(message)?;
         } else if update["type"] == "result" {
             let id = update["id"].as_u64().context("missing task id")?;
-            ensure!(pending.remove(&id).is_some(), "unknown task");
-            session.result(
+            let task = pending.remove(&id).context("unknown task")?;
+            session.task_result(
                 id,
+                &clean(&task, 80),
                 &clean(update["text"].as_str().context("missing result")?, 500),
             );
         } else {
@@ -335,6 +338,9 @@ Recent DM history follows
             last.elapsed() < Duration::from_secs(15),
             "feature stream stalled"
         );
+        if matches!(message, Message::Close(_)) {
+            break;
+        }
         if let Some(link) = &mut control {
             updates(link, &mut ws, &mut session, &mut pending)?;
         }
@@ -348,6 +354,7 @@ Recent DM history follows
                     let ahead = ws.read();
                     socket.set_nonblocking(false)?;
                     queued = match ahead {
+                        Ok(Message::Close(_)) => break,
                         Ok(message) => Some(message),
                         Err(tungstenite::Error::Io(e))
                             if e.kind() == std::io::ErrorKind::WouldBlock =>

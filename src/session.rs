@@ -322,6 +322,12 @@ fn should_prompt(reply: u64, run: usize) -> bool {
 const DELEGATE_HEADER: &str = "\n<function=delegate>\n<parameter=task>\n";
 const DELEGATE_FOOTER: &str = "\n</function>\n";
 
+enum CallUpdate {
+    Direct(String),
+    Result(String),
+    Stopped(String),
+}
+
 pub struct Session {
     delegate_only: bool,
     preview: Option<Preview>,
@@ -359,7 +365,9 @@ pub struct Session {
     played: usize,
     events: Vec<Event>,
     direct: bool,
-    questions: VecDeque<String>,
+    updates: VecDeque<CallUpdate>,
+    last_phrase: Option<String>,
+    silent_stop: bool,
     inserts: VecDeque<String>,
     lag: f32,
     quiet: usize,
@@ -459,7 +467,9 @@ impl Session {
             played: 0,
             events: vec![],
             direct: false,
-            questions: VecDeque::new(),
+            updates: VecDeque::new(),
+            last_phrase: None,
+            silent_stop: false,
             inserts: VecDeque::new(),
             lag: 0.,
             quiet: 0,
@@ -547,10 +557,22 @@ impl Session {
         Ok(())
     }
     pub fn answer_directly(&mut self, question: &str) {
-        self.questions.push_back(message(
+        self.updates.push_back(CallUpdate::Direct(message(
             "user",
             &format!("Answer briefly yourself without tools. If unsure, say so. {question}"),
-        ));
+        )));
+    }
+    pub fn task_stopped(&mut self, id: u64, task: &str) {
+        self.updates.push_back(CallUpdate::Stopped(message(
+            "tool",
+            &format!("Task {id} ({task}) cancelled by user. No result. Do not announce or retry."),
+        )));
+    }
+    pub fn task_result(&mut self, id: u64, task: &str, text: &str) {
+        self.updates.push_back(CallUpdate::Result(message(
+            "tool",
+            &format!("result done {id} ({task}) {text} Briefly announce only this result. Omit other tasks."),
+        )));
     }
     fn select_token(&self, logits: &A, first: bool) -> Result<u32> {
         let token = best(logits)?;
@@ -585,13 +607,14 @@ impl Session {
         }
     }
     pub fn busy(&self) -> bool {
-        !self.questions.is_empty() || self.busy_except_questions()
+        !self.updates.is_empty() || self.turn_busy()
     }
-    fn busy_except_questions(&self) -> bool {
+    fn turn_busy(&self) -> bool {
         self.active || self.tool.is_some() || !self.inserts.is_empty() || self.result_wait.is_some()
     }
     pub fn cancel(&mut self) {
         self.preview = None;
+        self.last_phrase = None;
         if !self.active && self.tool.is_none() {
             return;
         }
@@ -710,6 +733,15 @@ impl Session {
             };
             let phrase = rest[..cut].trim();
             if !phrase.is_empty() && !phrase.contains(['<', '>']) {
+                if self.last_phrase.as_deref() == Some(phrase)
+                    && phrase.split_whitespace().count() >= 4
+                {
+                    self.spoken += cut;
+                    return Ok(());
+                }
+                if self.last_phrase.is_some() {
+                    self.last_phrase = Some(phrase.to_owned());
+                }
                 ensure!(self.pending.len() < 16, "speech backlog exceeded");
                 self.pending.push_back(phrase.to_owned())
             }
@@ -820,7 +852,7 @@ impl Session {
             && self.tool.is_none()
             && !self.consume
             && self.replay.is_empty()
-            && self.questions.is_empty()
+            && self.updates.is_empty()
             && self.inserts.is_empty()
             && self.result_wait.is_none()
             && self.prev == self.pad;
@@ -869,6 +901,8 @@ impl Session {
         self.rms = rms;
         self.lag = self.rms;
         if voice {
+            self.silent_stop = false;
+            self.last_phrase = None;
             self.answered = false;
             self.quiet = 0;
             if !self.active {
@@ -879,15 +913,19 @@ impl Session {
             self.quiet += 1;
             self.run = 0
         }
-        if !self.busy_except_questions()
-            && !self.consume
-            && self.replay.is_empty()
-            && self.quiet >= 3
-        {
-            if let Some(question) = self.questions.pop_front() {
-                self.direct = true;
-                self.result_wait = Some(0);
-                self.prefill(&question)?;
+        if !self.turn_busy() && !self.consume && self.replay.is_empty() && self.quiet >= 3 {
+            if let Some(update) = self.updates.pop_front() {
+                self.direct = matches!(update, CallUpdate::Direct(_));
+                self.last_phrase.get_or_insert_with(String::new);
+                self.silent_stop = matches!(update, CallUpdate::Stopped(_)) && self.answered;
+                if !matches!(update, CallUpdate::Stopped(_)) {
+                    self.result_wait = Some(0);
+                }
+                match update {
+                    CallUpdate::Direct(s) | CallUpdate::Result(s) | CallUpdate::Stopped(s) => {
+                        self.prefill(&s)?
+                    }
+                }
             }
         }
         while !self.direct {
@@ -1006,7 +1044,7 @@ impl Session {
         {
             tok = self.start
         }
-        if consumed {
+        if consumed || (self.silent_stop && self.result_wait.is_none()) {
             tok = self.pad
         }
         if tok == self.pad {
