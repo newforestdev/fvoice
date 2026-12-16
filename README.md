@@ -230,15 +230,24 @@ measurements](validation/m1.md) for observed limits.
 
 ## Experimental Steelbeach calls
 
-The phone runs the 4B Listener and either Apple speech synthesis or Pocket TTS. The Mac runs the
-4B Thinker and duplex heads. No Watchdog tools, Buzz posts or microphone
-waveforms cross this interface. Treat feature vectors as sensitive speech
-data. This is a foreground, single-client experiment. Tailscale Funnel exposes the authenticated endpoint publicly.
+The phone runs the 4B Listener and either Apple speech synthesis or Pocket
+TTS. The Mac runs the 4B Thinker and duplex heads. Raw microphone audio
+stays on the phone. Treat feature vectors and transcripts as sensitive.
+This is a foreground, single-client experiment. Tailscale Funnel exposes
+the authenticated endpoint publicly.
+
+Choose the deployment before provisioning. On the Buzz Mac, follow
+[Running under Watchdog](#running-under-watchdog). One worker serves
+both standalone conversations and agent DMs. For an independent server
+use the manual instructions below. Only standalone conversations work
+without Watchdog. They create no Buzz tasks or transcripts.
 
 1. Build the 4B setup above and run the example bench once to create
    `target/ane24/silence-v1.safetensors`. Use the same 4B revision for
    the phone and Mac. Install the development build of Steelbeach.
-2. Run `xcrun devicectl list devices` and then `./phone-setup.sh DEVICE_ID`
+2. For Watchdog, first ensure `target/phone.token` matches the configured
+   token file. A fresh checkout can generate a different token.
+   Run `xcrun devicectl list devices` and then `./phone-setup.sh DEVICE_ID`
    with the desired paired phone. By default the script uses the local
    Tailscale DNS name and the public `/voice` path. The script
    provisions about 1.2 GB directly into the app container. Allow additional
@@ -251,14 +260,7 @@ data. This is a foreground, single-client experiment. Tailscale Funnel exposes t
    to 127.0.0.1:9826. On the Buzz Mac the persistent route was added with
    `tailscale funnel --bg --https=443 --set-path=/voice http://127.0.0.1:9826`.
    Keep the existing Buzz handler at the root. Check `tailscale serve status`.
-   On the Buzz Mac, the separate user LaunchAgent `net.maximumroi.fvoice`
-   starts at login and restarts on exit with a 30-second throttle. It runs
-   the copy in `~/Library/Application Support/MaximumROI/fvoice/bin` with
-   the paired token and 4B Thinker files in the parent directory. Rebuilding
-   this checkout does not update that copy. Stage the release binary and
-   mlx.metallib there before restarting the job between calls. If you rotate
-   the token, update the runtime phone.token and reprovision the phone.
-   Check `~/Library/Logs/MaximumROI/fvoice.err.log` for service status.
+   On a managed Mac, skip the manual server.
    For a standalone LAN installation instead, set `FVOICE_IP` to the private
    IP on both scripts and use OpenSSL 3 for provisioning.
    Open Steelbeach Settings → Voice experiment → Voice conversation
@@ -294,36 +296,34 @@ Reply and phrase IDs start at one. After each utterance finishes, send
 Cancellation stops queued speech immediately. Reconnect with fresh encoder
 and session state after disconnecting. Playback accounting is per phrase.
 
-### Experimental agent calls
+### Agent calls
 
-On the authenticated Funnel connection, an agent DM can replace the first
-message with `{"type":"agent/1","text":"Agent Rex","reportFailures":true}`. Wait for
-`ready` and stream the same frames. The server can propose a task with
-`{"type":"delegate","id":1,"text":"task description"}`. The phone owns
-the Buzz credentials and sends each task immediately to the selected DM. Return a short answer
-or refusal as `{"type":"result","id":1,"text":"answer"}` on the same
-connection. Each outstanding ID can be resolved once. Keep streaming
-silence during a lookup.
+Steelbeach sends `agent/2` over the authenticated Funnel connection.
+In [src/phone.rs](src/phone.rs), fvoice relays a challenge and signed
+DM proof over the private control socket. Only Watchdog can provide
+the agent profile. The internal profile still carries the `agent/1`
+label for compatibility. Phone clients cannot use that greeting or
+submit their own task results. Older agent clients need an update.
 
-With `reportFailures` enabled, an unparseable tool call or a rejected
-delegation produces `{"type":"delegate_failed"}`. There is no task ID to
-resolve in this case. Steelbeach announces the failure and waits for the
-user. For valid requests it announces a handoff only after the signed
-event reaches the Buzz log. This confirms relay acceptance, not execution
-or completion by the agent.
+After `ready`, keep streaming the same feature frames during background
+work. The model proposes a task to Watchdog. Steelbeach signs and
+publishes the ticketed request through Buzz. Watchdog tracks acceptance
+and sends results to fvoice. The phone retains the signing keys.
+[src/session.rs](src/session.rs) queues spoken results individually
+until the current turn clears. Keep the 4B summaries in the model
+context so the caller can ask follow-up questions.
 
-Deploy the Watchdog DM tag support before enabling agent calls. The phone
-starts each call with just the agent name. Watchdog retains the DM history.
-At hang-up, the phone posts one transcript to the DM, with overflow in
-the same thread. It tags transcript entries with
-`["voice","transcript"]` and delegated work as `["voice","task"]`. A
-threaded answer stays in Buzz even if the caller hangs up. The stop
-control sends a cancellation request in that thread. Work may already
-have completed when the request arrives. Standalone
-calls skip transcription and Buzz.
+A playback interruption stops speech. Explicit task cancellation
+uses the Buzz root ID and waits for Watchdog's acknowledgement.
+Plain cancellation updates model context silently. Answer directly
+uses the selected question with tools disabled for that answer.
+Hanging up leaves accepted work running.
 
-### Updating an installed Mac service
+### Updating a standalone LaunchAgent
 
+Only use this procedure for an existing, loaded standalone job.
+The managed worker has its own deployment procedure in
+[Maximum ROI's voice guide](https://github.com/newforestdev/maximum_roi/blob/master/watchdog/VOICE.md).
 Build with `cargo build --locked --release`, then run
 `SIGN_IDENTITY="<Apple Development identity hash>" ./update-phone-service.sh`
 between calls. This updates the existing per-user launch agent installation
@@ -336,7 +336,7 @@ the service. It leaves the installed models and connection token in place.
 
 Set the Mac service environment variable `FVOICE_SKILLS_DIR` to the local
 skill library checkout. For an agent label such as `Agent Rex`, the server
-reads `rex/Skills.md` at the start of each call. The lowercased DM name must
+reads `rex/Skills.md` at the start of each call. The lowercased agent ID must
 match the agent directory (letters, digits, underscores and hyphens). Use
 the library's standard list format, for example
 
@@ -360,7 +360,9 @@ and task updates. Watchdog verifies the signed DM proof and monitors
 accepted Buzz tasks and replies. Audio features, speech and playback
 controls still go directly between the phone and fvoice.
 
-Use Watchdog's voice configuration and matching Steelbeach agent client
-for this mode. Leave the standalone LaunchAgent disabled on that port.
+See the [Watchdog service guide](https://github.com/newforestdev/maximum_roi/blob/master/watchdog/VOICE.md)
+for configuration, installation and diagnostics and the
+[Steelbeach call guide](https://github.com/newforestdev/buzz-ios-client/blob/main/docs/voice.md)
+for the phone implementation. Keep the standalone LaunchAgent off this port.
 For independent use, leave FVOICE_CONTROL unset. The CLI, LAN and
 standalone Funnel protocols above remain available.

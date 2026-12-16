@@ -2,6 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 job=net.maximumroi.fvoice
+if ! launchctl print "gui/$(id -u)/$job" >/dev/null 2>&1; then
+    echo "Standalone fvoice job is not loaded. For Watchdog, follow watchdog/VOICE.md in Maximum ROI." >&2
+    exit 1
+fi
 bin="$HOME/Library/Application Support/MaximumROI/fvoice/bin"
 : "${SIGN_IDENTITY:?Set SIGN_IDENTITY to the installed Apple Development signing identity}"
 test -x "$bin/speech"
