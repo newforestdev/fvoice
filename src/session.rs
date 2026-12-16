@@ -365,8 +365,6 @@ pub struct Session {
     force: bool,
     answered: bool,
     result_wait: Option<usize>,
-    announcements: VecDeque<String>,
-    announcing: bool,
     pub last_yield: f32,
     pub rms: f32,
 }
@@ -465,8 +463,6 @@ impl Session {
             force: false,
             answered: true,
             result_wait: None,
-            announcements: VecDeque::new(),
-            announcing: false,
             last_yield: 0.,
             rms: 0.,
         };
@@ -609,7 +605,6 @@ impl Session {
             }
         }
         self.active = false;
-        self.announcing = false;
         self.open = false;
         self.tool = None;
         self.prev = self.pad;
@@ -660,7 +655,6 @@ impl Session {
             && self.generated == self.played
         {
             self.active = false;
-            self.announcing = false;
             self.events.push(Event::Finished(self.reply))
         }
         Ok(())
@@ -757,36 +751,9 @@ impl Session {
             next,
         )
     }
-    pub fn announce(&mut self, text: String) -> Result<()> {
-        ensure!(
-            self.remote
-                && self.delegate_only
-                && self.announcements.len() < 8
-                && !text.trim().is_empty()
-        );
-        self.announcements.push_back(text);
-        Ok(())
-    }
     pub fn take_phrase(&mut self) -> Option<(u64, usize, String)> {
         if !self.remote {
             return None;
-        }
-        if !self.active
-            && !self.open
-            && !self.consume
-            && self.tool.is_none()
-            && self.quiet >= 5
-            && self.rms < 0.01
-            && !self.force
-        {
-            if let Some(text) = self.announcements.pop_front() {
-                self.reply += 1;
-                self.phrases = 0;
-                self.active = true;
-                self.announcing = true;
-                self.recent.clear();
-                self.pending.push_back(text);
-            }
         }
         let text = self.pending.pop_front()?;
         self.phrases += 1;
@@ -953,7 +920,7 @@ impl Session {
         if self.gate.update(
             self.last_yield,
             loud,
-            self.active && (self.announcing || !self.text.is_empty()),
+            self.active && !self.text.is_empty(),
             &self.preset,
         ) {
             self.timing.yielded = Some(Instant::now());

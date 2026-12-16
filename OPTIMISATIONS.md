@@ -231,3 +231,14 @@ at 245, delegation at 256 and the supplied answer at 287. Playback was
 simulated. The inputs differ from the previous run, so this checks
 delivery and headroom, not a speedup. Revisit if follow-up requests
 need the full tool result in the voice model's own context.
+
+### Restore model-generated completion summaries
+
+Keep managed spoken task results in the Thinker's call context. In a
+200-frame paced comparison on the same M1 with a synthetic task reply,
+the original server peaked at 11 queued frames, the managed server with
+model summaries at 13 and direct reading at 6. All drained the queue.
+Both model paths generated the same short summary. These were single
+runs with simulated playback. Direct reading reduced the peak but lost
+result context. Keep the original summary behavior and investigate
+measured stalls before changing that behavior again.

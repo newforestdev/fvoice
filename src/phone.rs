@@ -217,10 +217,10 @@ fn updates(
         if update["type"] == "result" {
             let id = update["id"].as_u64().context("missing task id")?;
             ensure!(pending.remove(&id).is_some(), "unknown task");
-            session.announce(clean(
-                update["text"].as_str().context("missing result")?,
-                500,
-            ))?;
+            session.result(
+                id,
+                &clean(update["text"].as_str().context("missing result")?, 500),
+            );
         } else {
             ws.send(message)?;
         }
