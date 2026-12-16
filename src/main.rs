@@ -1,3 +1,4 @@
+mod phone;
 use clap::{Parser, ValueEnum};
 use speech::{
     audio::{self, Live, Output},
@@ -19,6 +20,7 @@ use std::{
 };
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
 enum Mode {
+    Phone,
     Chat,
     Encode,
     Tts,
@@ -167,6 +169,13 @@ fn main() -> Result<()> {
     let flag = stop.clone();
     ctrlc::set_handler(move || flag.store(true, Ordering::Release))?;
     match a.mode {
+        Mode::Phone => {
+            ensure!(
+                a.backbone == "4b" && a.model_dir.is_none(),
+                "use phone --backbone 4b"
+            );
+            return phone::serve(&model_dir, &system, stop);
+        }
         Mode::Chat => {
             let lm = Thinker::load(&model_dir)?;
             let mut c = Cache::default();

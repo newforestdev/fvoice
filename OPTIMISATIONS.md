@@ -125,3 +125,52 @@ For an isolated 4B change, run the [paired benchmark](validation/thinker-pairs/R
 First establish a matched M3 Pro baseline. Investigate the writing interval separately from listening and post-writing recovery. Mixed INT3/INT4 Thinker weights, a 1.7B backbone, speculative text or codebook decoding, and a dedicated Metal 4 TensorOps comparison have no recorded end-to-end result here. A newer MLX backend or a different chip can justify a focused repeat.
 
 For each new trial add a row here or link a report under `validation/`. Record the date, device, control and candidate revisions, exact commands, relevant metrics, correctness checks, decision and what would change that decision. Preserve negative results even when removing the implementation.
+
+## 2026-12-16 · Steelbeach phone Listener experiment
+
+The 4B phone endpoint bypasses the Mac Listener and Qwen worker. On a 16 GB
+M1 the Swift frontend with the four exported Core ML stacks tracked the
+Metal Listener on validation/question.wav. Worst relative L2 across 28
+rows was 0.0029 with scalar convolutions and 0.0020 after switching the
+initial projection, depthwise operations and activations to Accelerate.
+Keep Accelerate. Both implementations produced the expected Paris reply
+on the iPhone 16 Pro. The final paced Debug replay fed 127 frames in
+10.1602 s for 10.16 s of input and received all 127 confirmations over
+local TLS. This measures paced delivery after model preparation, not
+uncapped inference speed or an improvement to Mac throughput. The first
+build lacked comparable timing. A separate unpaced Mac feature replay
+of validation/interrupt.wav with playback confirmations deliberately
+withheld emitted cancellation for the counting response. That checks
+the remote playback gate, not acoustic echo handling. Repeat on the
+12 Pro Max and 14 before deciding the minimum device. Measure sustained
+queue age and live barge-in separately.
+
+### Live microphone follow-up
+
+The iPhone 16 Pro with Vera passed file replay but sent zero live frames
+with a player attached to the microphone engine. Waiting 15 seconds and
+adding a muted monitoring bus did not recover input. Using a separate
+playback engine and requesting system echo cancellation when supported
+produced over 375 consecutive frames on the same phone and M1. These
+changes were tested together. Recheck older phones on the voice processing
+fallback before drawing conclusions about them. Reinstalling the app
+can incur over a minute of Core ML preparation despite cached weights.
+Steelbeach now prepares a fresh Listener in advance and shares the
+in-flight Pocket TTS load with the call. No user audio is cached.
+
+### Phone delegation formatting, 16 December 2026
+
+Two live tool calls failed parsing. Their text was not logged. In agent mode
+the 4B model now selects the tool and writes the task through its closing
+parameter tag. The session supplies the fixed header and footer for the
+single available tool. Keep the parser and reject incomplete arguments.
+
+On a 16 GB M1 running macOS 26.6.2, release build at 312b098 with the local
+phone changes, three unpaced WebSocket feature replays with simulated
+playback receipts each delegated once before and after. The two capitals
+were answered directly and the follow-up about completion produced no
+extra task. The directory, cat image and directory with follow-up dispatched
+at frame indices 269, 67 and 81 before and 256, 56 and 70 after. First speech
+indices stayed at 35, 43 and 56. These are protocol checks, with no audio
+playback or frame latency measurements. They do not reproduce the original
+failures. Revisit if live logs show incomplete arguments or rejected calls.

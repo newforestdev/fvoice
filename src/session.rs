@@ -44,6 +44,13 @@ pub fn parse_tool(s: &str) -> Option<(String, Value)> {
     if !valid(name) {
         return None;
     }
+    // The 4B model sometimes repeats the closing tag after a complete delegation.
+    // Only skip trailing closers. The parameter parser still checks every argument.
+    if name == "delegate" {
+        while let Some(body) = rest.trim_end().strip_suffix("</function>") {
+            rest = body;
+        }
+    }
     let mut args = serde_json::Map::new();
     while !rest.trim().is_empty() {
         let (key, body) = rest.trim().strip_prefix("<parameter=")?.split_once('>')?;
@@ -310,7 +317,13 @@ fn should_prompt(reply: u64, run: usize) -> bool {
     run >= 5 || (reply == 0 && run >= 4)
 }
 
+// Agent calls expose exactly one tool with one free-form argument. Let the
+// model choose when to open it and what to ask, and supply the fixed syntax.
+const DELEGATE_HEADER: &str = "\n<function=delegate>\n<parameter=task>\n";
+const DELEGATE_FOOTER: &str = "\n</function>\n";
+
 pub struct Session {
+    delegate_only: bool,
     preview: Option<Preview>,
     pub timing: Timings,
     decode_cost: Duration,
@@ -318,6 +331,8 @@ pub struct Session {
     cache: Cache,
     heads: Heads,
     listener: Option<Listener>,
+    remote: bool,
+    phrases: usize,
     worker: Option<Worker>,
     preset: Value,
     pad: u32,
@@ -369,10 +384,34 @@ impl Session {
         tools: bool,
         models: Option<&Path>,
     ) -> Result<(Self, Option<crate::listener::ane::Encoder>)> {
+        Self::load(dir, system, reference, tools, models, false)
+    }
+    pub fn open_remote(dir: &Path, system: &str, delegate: bool) -> Result<Self> {
+        let prompt = if delegate {
+            let tool = serde_json::json!({"type":"function","function":{"name":"delegate","description":"Ask the background agent to work on the user’s computer. Use for file operations, commands, coding, searches and fresh information. Include necessary details.","parameters":{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}}});
+            format!(
+                "You are provided with the following tools:\n\n<tools>\n{tool}\n</tools>\n{system}"
+            )
+        } else {
+            system.to_owned()
+        };
+        let mut session = Self::load(dir, &prompt, None, false, None, true)?.0;
+        session.delegate_only = delegate;
+        Ok(session)
+    }
+    fn load(
+        dir: &Path,
+        system: &str,
+        reference: Option<Reference>,
+        tools: bool,
+        models: Option<&Path>,
+        remote: bool,
+    ) -> Result<(Self, Option<crate::listener::ane::Encoder>)> {
         // Load Core ML before the GPU models so compilation cannot evict warmed pages.
         let opening = std::time::Instant::now();
         let (listener, mut encoder) = match models {
             Some(path) => (None, Some(crate::listener::ane::Encoder::load(dir, path)?)),
+            None if remote => (None, None),
             None => (Some(Listener::load(dir)?), None),
         };
         if profiling() {
@@ -382,6 +421,7 @@ impl Session {
         let pad = n(&c, "pad_id") as u32;
 
         let mut s = Self {
+            delegate_only: false,
             preview: None,
             timing: Timings::default(),
             decode_cost: Duration::ZERO,
@@ -389,6 +429,8 @@ impl Session {
             cache: Cache::default(),
             heads: Heads::load(dir)?,
             listener,
+            remote,
+            phrases: 0,
             worker: None,
             preset: c["decode_preset"].clone(),
             pad,
@@ -447,7 +489,9 @@ impl Session {
         let start = std::time::Instant::now();
         let mut heads = self.heads.clone();
         let mut cache = self.cache.clone();
-        let enc = if let Some(encoder) = encoder {
+        let enc = if self.remote {
+            ops::zeros_dtype(&[1, 1, 1024], D::Float32)?
+        } else if let Some(encoder) = encoder {
             encoder.warmup()?
         } else {
             self.listener
@@ -628,7 +672,7 @@ impl Session {
             self.events.push(Event::Text(self.reply, delta.to_owned()));
             self.printed = text.len()
         }
-        if self.worker.is_some() {
+        if self.remote || self.worker.is_some() {
             let rest = &text[self.spoken..];
             let cut = if done {
                 rest.len()
@@ -654,7 +698,7 @@ impl Session {
         ensure!(
             self.listener.is_none() && row.len() == 1024 && pcm.len() == crate::listener::FRAME
         );
-        self.process_inner(pcm, frame_start, Some((row, elapsed)), None)
+        self.process_inner(pcm, None, frame_start, Some((row, elapsed)), None)
     }
     pub fn process_with_preview(
         &mut self,
@@ -670,7 +714,7 @@ impl Session {
                 && next.len() == 1024
                 && pcm.len() == crate::listener::FRAME
         );
-        self.process_inner(pcm, frame_start, Some((row, elapsed)), Some(next))
+        self.process_inner(pcm, None, frame_start, Some((row, elapsed)), Some(next))
     }
     pub fn process(&mut self, pcm: &[f32]) -> Result<Vec<Event>> {
         self.process_at(pcm, std::time::Instant::now())
@@ -681,11 +725,46 @@ impl Session {
         pcm: &[f32],
         frame_start: std::time::Instant,
     ) -> Result<Vec<Event>> {
-        self.process_inner(pcm, frame_start, None, None)
+        self.process_inner(pcm, None, frame_start, None, None)
+    }
+    pub fn remote_frame(&mut self, row: &[f32], rms: f32) -> Result<Vec<Event>> {
+        ensure!(
+            self.remote
+                && row.len() == 1024
+                && row.iter().all(|v| v.is_finite())
+                && (0.0..=16.0).contains(&rms)
+        );
+        self.process_inner(
+            &[],
+            Some(rms),
+            std::time::Instant::now(),
+            Some((row, Duration::ZERO)),
+            None,
+        )
+    }
+    pub fn take_phrase(&mut self) -> Option<(u64, usize, String)> {
+        if !self.remote {
+            return None;
+        }
+        let text = self.pending.pop_front()?;
+        self.phrases += 1;
+        self.jobs += 1;
+        Some((self.reply, self.phrases, text))
+    }
+    pub fn phrase_played(&mut self, reply: u64, phrase: usize) -> Result<()> {
+        if self.remote && self.active && self.reply == reply {
+            ensure!(
+                self.jobs > 0 && phrase == self.phrases - self.jobs + 1,
+                "unexpected playback confirmation"
+            );
+            self.jobs -= 1;
+        }
+        Ok(())
     }
     fn process_inner(
         &mut self,
         pcm: &[f32],
+        rms: Option<f32>,
         frame_start: std::time::Instant,
         encoded: Option<(&[f32], Duration)>,
         next: Option<&[f32]>,
@@ -725,7 +804,13 @@ impl Session {
             enc
         };
         let result = match enc {
-            Some(enc) => self.process_locked(pcm, frame_start, enc, next, cached),
+            Some(enc) => self.process_locked(
+                rms.unwrap_or_else(|| (pcm.iter().map(|x| x * x).sum::<f32>() / 1280.).sqrt()),
+                frame_start,
+                enc,
+                next,
+                cached,
+            ),
             None => self.poll(),
         };
         self.timing.hold = locked.elapsed();
@@ -733,7 +818,7 @@ impl Session {
     }
     fn process_locked(
         &mut self,
-        pcm: &[f32],
+        rms: f32,
         frame_start: std::time::Instant,
         enc: A,
         next: Option<&[f32]>,
@@ -742,7 +827,7 @@ impl Session {
         use std::time::Instant;
         let voice = self.lag >= 0.01;
         let loud = self.lag >= 0.02;
-        self.rms = (pcm.iter().map(|x| x * x).sum::<f32>() / 1280.).sqrt();
+        self.rms = rms;
         self.lag = self.rms;
         if voice {
             self.answered = false;
@@ -874,8 +959,21 @@ impl Session {
         if tok == self.pad {
             self.preview = speculative;
         }
-        if let Some(ids) = self.tool.as_mut() {
+        if let Some(mut ids) = self.tool.take() {
             ids.push(tok);
+            if self.delegate_only && tok < self.pad && self.lm.decode(&[tok])?.contains('>') {
+                let body = self.lm.decode(&ids)?;
+                if body.trim_end().ends_with("</parameter>") {
+                    // The final argument token hasn't entered the cache yet.
+                    let mut tail = vec![tok];
+                    tail.extend(self.lm.ids(DELEGATE_FOOTER)?);
+                    ids.extend_from_slice(&tail[1..]);
+                    ids.push(self.tool_close);
+                    let emb = self.text_embedding(&tail)?;
+                    self.lm.advance(&emb, &mut self.cache)?;
+                    tok = self.tool_close;
+                }
+            }
             if tok == self.tool_close
                 || tok == self.end
                 || tok == self.pad
@@ -886,21 +984,31 @@ impl Session {
                 let raw = self
                     .lm
                     .tokenizer
-                    .decode(ids, false)
+                    .decode(&ids, false)
                     .map_err(anyhow::Error::msg)?;
                 if let Some((name, args)) = parse_tool(&raw) {
                     self.call += 1;
                     self.events.push(Event::Tool(self.call, name, args))
                 } else {
+                    if self.delegate_only {
+                        // Keep speech and task contents out of the service log.
+                        eprintln!(
+                            "Delegate rejected: tokens={} parameter_closed={} tool_closed={}",
+                            ids.len(),
+                            raw.contains("</parameter>"),
+                            tok == self.tool_close
+                        );
+                    }
                     self.events
                         .push(Event::Warning("invalid tool call discarded".into()))
                 }
-                self.tool = None;
                 if tok == self.tool_close {
                     let emb = self.text_embedding(&[tok])?;
                     self.lm.advance(&emb, &mut self.cache)?;
                 }
                 tok = self.end;
+            } else {
+                self.tool = Some(ids);
             }
         } else {
             if tok == self.start && !self.open {
@@ -914,6 +1022,7 @@ impl Session {
                 self.recent.clear();
                 self.printed = 0;
                 self.spoken = 0;
+                self.phrases = 0;
                 self.generated = 0;
                 self.played = 0;
                 self.run = 0;
@@ -942,7 +1051,16 @@ impl Session {
             for step in 0..=1 {
                 if tok == self.tool_open {
                     self.emit(true)?;
-                    self.tool = Some(vec![tok]);
+                    let mut ids = vec![tok];
+                    if self.delegate_only {
+                        ids.extend(self.lm.ids(DELEGATE_HEADER)?);
+                        // The next real frame consumes the last header token.
+                        let (last, prefix) = ids.split_last().unwrap();
+                        let emb = self.text_embedding(prefix)?;
+                        self.lm.advance(&emb, &mut self.cache)?;
+                        tok = *last;
+                    }
+                    self.tool = Some(ids);
                     break;
                 }
                 if !self.open || tok >= self.pad {
@@ -952,7 +1070,7 @@ impl Session {
                 self.text.push(tok);
                 self.emit(false)?;
                 if step == 1
-                    || self.worker.is_none()
+                    || (!self.remote && self.worker.is_none())
                     || self.spoken > 0
                     || self.text.len() >= 16
                     || voice
@@ -984,6 +1102,43 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn phone_delegate_envelope_requires_a_complete_argument() {
+        let call = |body: &str| {
+            parse_tool(&format!(
+                "<tool_call>{DELEGATE_HEADER}{body}{DELEGATE_FOOTER}</tool_call>"
+            ))
+        };
+        let (name, args) = call("List files in ~/Projects.\n</parameter>").unwrap();
+        assert_eq!(name, "delegate");
+        assert_eq!(
+            args["task"].as_str().unwrap().trim(),
+            "List files in ~/Projects."
+        );
+        assert!(call("List files in").is_none());
+        assert!(call("one</parameter><parameter=task>two</parameter>").is_none());
+    }
+
+    #[test]
+    fn repeated_delegate_closer_preserves_only_complete_requests() {
+        let start = "<tool_call><function=delegate><parameter=task>list files";
+        let end = "</function></function></tool_call>";
+        let call = format!("{start}</parameter>{end}");
+        let (name, args) = parse_tool(&call).unwrap();
+        assert_eq!(name, "delegate");
+        assert_eq!(args["task"], "list files");
+        assert!(parse_tool(&format!("{start}{end}")).is_none());
+        assert!(parse_tool(&format!(
+            "{start}</parameter><parameter=task>other</parameter>{end}"
+        ))
+        .is_none());
+        assert!(parse_tool(&format!(
+            "{start}</parameter></function><function=other>{end}"
+        ))
+        .is_none());
+        assert!(parse_tool(&format!("{start}</parameter></function>")).is_none());
+    }
+
     #[test]
     fn extra_token_budget() {
         let ms = Duration::from_millis;

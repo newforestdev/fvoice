@@ -16,3 +16,5 @@ hound="3"
 cpal="0.15"
 ctrlc="3"
 sonora="0.2"
+tungstenite = "0.29"
+rustls = { version = "0.23.46", default-features = false, features = ["std", "ring"] }

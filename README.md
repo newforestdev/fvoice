@@ -227,3 +227,124 @@ when overloaded. A passing test confirms synthesis and completion. Compare
 the processed count with 750 per minute and inspect late frames to assess real time.
 See the [Thinker benchmark](validation/thinker.md) and the [earlier M1
 measurements](validation/m1.md) for observed limits.
+
+## Experimental Steelbeach calls
+
+The phone runs the 4B Listener and either Apple speech synthesis or Pocket TTS. The Mac runs the
+4B Thinker and duplex heads. No Watchdog tools, Buzz posts or microphone
+waveforms cross this interface. Treat feature vectors as sensitive speech
+data. This is a foreground, single-client experiment. Tailscale Funnel exposes the authenticated endpoint publicly.
+
+1. Build the 4B setup above and run the example bench once to create
+   `target/ane24/silence-v1.safetensors`. Use the same 4B revision for
+   the phone and Mac. Install the development build of Steelbeach.
+2. Run `xcrun devicectl list devices` and then `./phone-setup.sh DEVICE_ID`
+   with the desired paired phone. By default the script uses the local
+   Tailscale DNS name and the public `/voice` path. The script
+   provisions about 1.2 GB directly into the app container. Allow additional
+   space for Core ML compilation. Reprovision if the Funnel hostname,
+   token or weights change. LAN mode also needs reprovisioning when its
+   IP or certificate changes. Keep target/ private. It contains the phone
+   credential and any generated LAN server key.
+3. On a development Mac without a LaunchAgent, start `./phone-server.sh`
+   and leave it running. The default listener binds
+   to 127.0.0.1:9826. On the Buzz Mac the persistent route was added with
+   `tailscale funnel --bg --https=443 --set-path=/voice http://127.0.0.1:9826`.
+   Keep the existing Buzz handler at the root. Check `tailscale serve status`.
+   On the Buzz Mac, the separate user LaunchAgent `net.maximumroi.fvoice`
+   starts at login and restarts on exit with a 30-second throttle. It runs
+   the copy in `~/Library/Application Support/MaximumROI/fvoice/bin` with
+   the paired token and 4B Thinker files in the parent directory. Rebuilding
+   this checkout does not update that copy. Stage the release binary and
+   mlx.metallib there before restarting the job between calls. If you rotate
+   the token, update the runtime phone.token and reprovision the phone.
+   Check `~/Library/Logs/MaximumROI/fvoice.err.log` for service status.
+   For a standalone LAN installation instead, set `FVOICE_IP` to the private
+   IP on both scripts and use OpenSSL 3 for provisioning.
+   Open Steelbeach Settings → Voice experiment → Voice conversation
+   and tap Start call. Allow microphone access and any required local
+   network access. Wait for Listening. End the call before leaving the screen.
+   Ctrl-C stops a manual server. A fresh session loads for each call.
+4. To replay the synthetic test without opening the microphone, launch a
+   Debug build with `-voiceReplay`. The phone speaks the response and writes
+   the final status into Library/Application Support/PhoneListener/result.txt.
+   Add `-useVera` to select and save the built-in Pocket TTS voice Vera
+   during the replay. This can also be set under Settings → Voice experiment
+   → Voice. The model downloads on first use unless provisioned locally in
+   `PhoneListener/Models/pocket-tts/v2.1/english_2026-10`. No voice recording
+   is needed. Relaunch normally afterwards.
+
+### Wire format v1
+
+Funnel uses a TLS WebSocket on port 443 with normal system trust, a bearer
+token on the upgrade request and the initial text message `fvoice/1`.
+TLS terminates at Tailscale on the Mac. The hop to fvoice is loopback only.
+The optional LAN mode uses a pinned certificate on port 9826 and sends
+`fvoice/1 ` followed by the token as its first message. Wait for `ready`.
+Each binary message contains one 80 ms row from the
+primed encoder, in order, including silence. It is 4104 bytes, little endian,
+with a zero-based UInt32 sequence, Float32 RMS of that same 1280-sample
+16 kHz frame, then 1024 Float32 features. No audio fallback. A gap or a
+backlog of 20 outstanding frames terminates the call.
+
+The server sends JSON messages with type `received` and cumulative count,
+`speak` with reply, phrase and text, or `cancel` / `finished` with reply.
+Reply and phrase IDs start at one. After each utterance finishes, send
+`{"type":"played","reply":1,"phrase":1}` with the corresponding IDs.
+Cancellation stops queued speech immediately. Reconnect with fresh encoder
+and session state after disconnecting. Playback accounting is per phrase.
+
+### Experimental agent calls
+
+On the authenticated Funnel connection, an agent DM can replace the first
+message with `{"type":"agent/1","text":"Agent Rex","reportFailures":true}`. Wait for
+`ready` and stream the same frames. The server can propose a task with
+`{"type":"delegate","id":1,"text":"task description"}`. The phone owns
+the Buzz credentials and sends each task immediately to the selected DM. Return a short answer
+or refusal as `{"type":"result","id":1,"text":"answer"}` on the same
+connection. Each outstanding ID can be resolved once. Keep streaming
+silence during a lookup.
+
+With `reportFailures` enabled, an unparseable tool call or a rejected
+delegation produces `{"type":"delegate_failed"}`. There is no task ID to
+resolve in this case. Steelbeach announces the failure and waits for the
+user. For valid requests it announces a handoff only after the signed
+event reaches the Buzz log. This confirms relay acceptance, not execution
+or completion by the agent.
+
+Deploy the Watchdog DM tag support before enabling agent calls. The phone
+starts each call with just the agent name. Watchdog retains the DM history.
+At hang-up, the phone posts one transcript to the DM, with overflow in
+the same thread. It tags transcript entries with
+`["voice","transcript"]` and delegated work as `["voice","task"]`. A
+threaded answer stays in Buzz even if the caller hangs up. The stop
+control sends a cancellation request in that thread. Work may already
+have completed when the request arrives. Standalone
+calls skip transcription and Buzz.
+
+### Updating an installed Mac service
+
+Build with `cargo build --locked --release`, then run
+`SIGN_IDENTITY="<Apple Development identity hash>" ./update-phone-service.sh`
+between calls. This updates the existing per-user launch agent installation
+under Application Support. The updater signs both the executable and the
+listener library, replaces the build directory search path with
+`@executable_path`, checks the previous signed requirement and restarts
+the service. It leaves the installed models and connection token in place.
+
+### Discovering delegate skills
+
+Set the Mac service environment variable `FVOICE_SKILLS_DIR` to the local
+skill library checkout. For an agent label such as `Agent Rex`, the server
+reads `rex/Skills.md` at the start of each call. The lowercased DM name must
+match the agent directory (letters, digits, underscores and hyphens). Use
+the library's standard list format, for example
+
+    - **name** — Short description of when to use it. `name/SKILL.md`
+
+Only index names and short descriptions go into the voice prompt. The
+agent handles the implementation and tool permissions. Keep descriptions
+concise because the voice prompt budgets about 2,400 characters for skills.
+No restart or phone update is needed for index changes. A missing index
+or a read taking over 750 ms leaves the normal delegation tool available.
+The first access to a removable volume may require macOS approval.
