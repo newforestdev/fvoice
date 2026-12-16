@@ -213,3 +213,21 @@ First speech was at frame 35, a cancellation at 245, one delegation
 at 256 and spoken completion text at 301. Playback confirmations were
 simulated, so this does not measure speaker gaps. These conditions differ
 from the standalone run. Check sustained calls on the actual device.
+
+### Managed completion speech
+
+In the live paired call, the signed task and 248-character threaded
+reply both arrived. The phone hit the 20-frame limit after 183
+acknowledgements around result delivery. Avoid putting a long tool
+prefill and another decode on the frame path. Wait for quiet and put
+the bounded answer directly through the existing phrase, yield and
+playback machinery. Standalone tool results keep the original path.
+
+With the same M1, a 358-frame paced direct replay using the configured
+Rex capability labels and a longer synthetic response averaged 78.8 ms
+(P95 99.7 ms). Peak queue was ten, final queue zero, peak receipt age
+860 ms and final age 75 ms. First speech was at frame 35, cancellation
+at 245, delegation at 256 and the supplied answer at 287. Playback was
+simulated. The inputs differ from the previous run, so this checks
+delivery and headroom, not a speedup. Revisit if follow-up requests
+need the full tool result in the voice model's own context.
